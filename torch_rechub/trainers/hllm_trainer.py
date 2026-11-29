@@ -1,0 +1,159 @@
+"""Train an end-to-end HLLM with shared negatives and bounded activation memory."""
+
+from pathlib import Path
+
+import torch
+import torch.distributed as dist
+
+
+class _CPUAdamW:
+    """Run PyTorch AdamW on FP32 CPU weights with a file-backed second moment."""
+
+    def __init__(self, parameters, directory, learning_rate, weight_decay):
+        self.parameters = parameters
+        self.masters = [parameter.detach().to("cpu", dtype=torch.float32, copy=True).requires_grad_() for parameter in parameters]
+        self.optimizer = torch.optim.AdamW(self.masters, lr=learning_rate, weight_decay=weight_decay, fused=True)
+        count = sum(parameter.numel() for parameter in self.masters)
+        state_path = Path(directory) / "exp_avg_sq"
+        state_path.touch(exist_ok=False)
+        second_moment = torch.from_file(str(state_path), shared=True, size=count, dtype=torch.float32)
+        offset = 0
+        for master in self.masters:
+            end = offset + master.numel()
+            self.optimizer.state[master] = {
+                "step": torch.zeros(()),
+                "exp_avg": torch.zeros_like(master),
+                "exp_avg_sq": second_moment[offset:end].view_as(master),
+            }
+            offset = end
+
+    @torch.no_grad()
+    def step(self):
+        group = self.optimizer.param_groups[0]
+        try:
+            for parameter, master in zip(self.parameters, self.masters):
+                if parameter.grad is None:
+                    continue
+                master.grad = parameter.grad.to("cpu", dtype=torch.float32)
+                group["params"] = [master]
+                self.optimizer.step()
+                parameter.copy_(master)
+                parameter.grad = None
+                master.grad = None
+        finally:
+            group["params"] = self.masters
+
+
+class HLLMTrainer:
+    """Apply one optimizer update per global batch of HLLM next-item targets.
+
+    The token table is left-padded and indexed by item ID. Row zero is reserved
+    for history and target padding. The caller supplies the histories, labels,
+    and one vector of shared negative IDs for each optimizer step. When a
+    distributed process group is active, every rank supplies the same global
+    batch and the trainer partitions its users across the ranks.
+    """
+
+    def __init__(self, model, item_input_ids, item_attention_mask, *, item_batch_size=64, micro_batch_size=8, mixed_precision=False, learning_rate=1e-4, weight_decay=0.01, offload_directory=None):
+        if item_input_ids.ndim != 2 or item_input_ids.shape != item_attention_mask.shape or item_input_ids.size(0) < 2:
+            raise ValueError("Provide matching item token and attention mask tables with a padding row.")
+        if item_batch_size < 1 or micro_batch_size < 1:
+            raise ValueError("Item and user batch sizes must be positive.")
+        self.model = model
+        self.device = model.item_token.device
+        self.item_input_ids = item_input_ids.cpu()
+        self.item_attention_mask = item_attention_mask.cpu()
+        self.item_lengths = self.item_attention_mask.count_nonzero(dim=1)
+        if not self.item_lengths[1:].all():
+            raise ValueError("Every real item needs at least one text token.")
+        self.item_batch_size = item_batch_size
+        self.micro_batch_size = micro_batch_size
+        self.mixed_precision = mixed_precision
+        self.parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+        self.world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
+        self.rank = dist.get_rank() if self.world_size > 1 else 0
+        if self.world_size > 1:
+            with torch.no_grad():
+                for tensor in (*model.parameters(), *model.buffers()):
+                    dist.broadcast(tensor, src=0)
+        self._offload = None
+        if offload_directory is None:
+            self.optimizer = torch.optim.AdamW(self.parameters, lr=learning_rate, weight_decay=weight_decay, fused=True)
+        else:
+            self._offload = _CPUAdamW(self.parameters, offload_directory, learning_rate, weight_decay)
+            self.optimizer = self._offload.optimizer
+
+    def _item_batches(self, item_ids):
+        ids = item_ids.cpu()
+        ids = ids[self.item_lengths[ids].argsort()]
+        for group in ids.split(self.item_batch_size):
+            width = self.item_lengths[group[-1]].item()
+            yield group.to(self.device), self.item_input_ids[group, -width:].to(self.device), self.item_attention_mask[group, -width:].to(self.device)
+
+    def _encode_items(self, tokens, mask):
+        with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.mixed_precision):
+            return self.model.encode_items(tokens, mask)
+
+    @torch.no_grad()
+    def _item_vectors(self, batches):
+        vectors = torch.zeros((len(self.item_lengths), self.model.item_token.size(-1)), device=self.device)
+        for ids, tokens, mask in batches:
+            vectors[ids] = self._encode_items(tokens, mask).float()
+        return vectors
+
+    def item_vectors(self, item_ids):
+        """Encode selected real items into a table indexed by catalog IDs."""
+        return self._item_vectors(self._item_batches(item_ids))
+
+    def _backward(self, histories, labels, negatives, target_count):
+        item_ids = torch.cat((histories.flatten(), labels.flatten(), negatives)).unique()
+        batches = list(self._item_batches(item_ids[item_ids.ne(0)]))
+        vectors = self._item_vectors(batches).requires_grad_()
+        total_loss = torch.zeros((), device=self.device)
+        order = histories.count_nonzero(dim=1).argsort()
+        for rows in order.split(self.micro_batch_size):
+            history, targets = histories[rows], labels[rows]
+            width = history[-1].count_nonzero().item()
+            history, targets = history[:, -width:], targets[:, -width:]
+            valid = targets.ne(0)
+            with torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.mixed_precision):
+                states = self.model.encode_users(vectors[history], history.ne(0))
+            loss = self.model.sampled_loss(states[valid], vectors[targets[valid]], vectors[negatives])
+            (loss / target_count).backward()
+            total_loss += loss.detach()
+        # Recompute one deterministic item batch at a time and pass the summed
+        # input and scoring gradients into the corresponding item activations.
+        for ids, tokens, mask in batches:
+            features = self._encode_items(tokens, mask)
+            features.backward(vectors.grad[ids].to(features.dtype))
+        return total_loss
+
+    def backward(self, histories, labels, negatives):
+        """Populate gradients for one global step and return the summed loss and target count."""
+        target_count = labels.count_nonzero().item()
+        if not target_count:
+            raise ValueError("The global training batch has no next-item targets.")
+        self.model.clamp_logit_scale()
+        histories, labels = histories[self.rank::self.world_size], labels[self.rank::self.world_size]
+        supervised = labels.ne(0).any(dim=1)
+        if supervised.all() and labels.size(0):
+            loss = self._backward(histories, labels, negatives, target_count)
+        elif supervised.any():
+            loss = self._backward(histories[supervised], labels[supervised], negatives, target_count)
+        else:
+            loss = torch.zeros((), device=self.device)
+        if self.world_size > 1:
+            dist.all_reduce(loss)
+            for parameter in self.parameters:
+                if parameter.grad is None:
+                    parameter.grad = torch.zeros_like(parameter)
+                dist.all_reduce(parameter.grad)
+        return loss.item(), target_count
+
+    def step(self):
+        """Apply one optimizer update and clear gradients."""
+        if self._offload is not None:
+            self._offload.step()
+        else:
+            self.optimizer.step()
+            self.optimizer.zero_grad(set_to_none=True)

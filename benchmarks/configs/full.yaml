@@ -5,6 +5,12 @@ movielens:
   models: [YoutubeDNN, MIND, ComirecDR, ComirecSA, DSSM, GRU4Rec, NARM, STAMP, SASRec, SINE]
   epochs: 10
 
+movielens_sequence:
+  path: examples/generative/data/ml-1m/ratings.dat
+  models: [SASRec, HSTU]
+  epochs: 10
+  hllm_1b_epochs: 5
+
 criteo:
   path: data/criteo/criteo.csv
   models: [WideDeep, DeepFM]

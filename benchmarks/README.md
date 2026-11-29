@@ -33,6 +33,51 @@ WideDeep、DeepFM 和 DCN 使用同一训练、验证与测试切分，均训练
 
 其他数据集的模型对照、指标定义和复现命令见[中文 Benchmark 文档](../docs/content/zh/tools/benchmark.mdx)和[全量结果表](./FULL_RESULTS.md)。
 
+## MovieLens-1M 序列与生成式推荐
+
+[四模型评测结果与 HLLM、TIGER 低分诊断](./MOVIELENS_SEQUENCE_RESULTS.md)
+
+```bash
+python -m benchmarks.full movielens_sequence --data /path/to/ml-1m/ratings.dat --device cuda:0
+```
+
+两个模型使用同一份时间切分。每位用户的最后两次交互分别作为验证和测试目标。训练沿用 [PR #296](https://github.com/datawhalechina/torch-rechub/pull/296) 的每用户一条序列，从剩余交互中保留最近最多 201 条，用最多 200 个输入位置逐位置预测下一件物品。验证和测试各使用最近最多 200 个物品 ID。时间戳用于确定顺序，同秒交互保留原始文件顺序。两个模型在三个相同的随机种子下共享样本顺序、全词表交叉熵、优化器和训练轮数，每次按验证 NDCG@10 选权重。
+
+评估时从全库中排除目标之前的所有已见物品，保留当前目标，包括重复交互。输出目录中的 `interactions.csv` 包含物品、用户、时间戳和切分标签，也可以直接通过 `--data` 复用。`context` 包含训练窗口的第一个输入及更早的交互，`train` 标记参与 next-item 损失的目标。`protocol.yaml` 记录各随机种子的训练参数、选中的轮次和测试指标。`suite.md` 和 `suite.yaml` 记录三个种子的测试均值。
+
+HLLM 和 TIGER 也可以在此切分上评估。`--item-artifacts` 指向包含 `movie_id_map.json` 的目录，映射值从 1 开始，按原始电影 ID 升序排列。HLLM 读取 `item_embeddings.pt` 中按映射排列的文本向量，补位为第 0 行。TIGER 读取 `semantic_ids.json`，每个映射编号对应唯一且等长的语义 ID。TIGER 需要 `generative` 依赖。
+
+```bash
+python -m benchmarks.full movielens_sequence --data /path/to/ml-1m/ratings.dat \
+  --models HLLM TIGER --item-artifacts /path/to/movie-artifacts --device cuda:0
+```
+
+HLLM 冻结文本向量，学习到 32 维的投影和用户序列编码器，沿用全库物品交叉熵。TIGER 每轮为每位用户从同一训练窗口均匀抽取四个有效位置，优化语义 token 交叉熵，并用 20 路 beam search 评估。搜索时只保留能到达合法候选电影的前缀。报告的 TIGER 指标是 Hit 和 NDCG，GAUC 需要全库分数。
+
+### HLLM-1B 端到端训练
+
+安装 `benchmark` 和 `generative` 依赖后，从仓库根目录运行。`--data` 可传入已有的 `interactions.csv` 或原始 `ratings.dat`，`--movies` 指向同一份 MovieLens-1M 的 `movies.dat`。输出目录须为新目录。
+
+```bash
+python -m benchmarks.full movielens_sequence --models HLLM-1B \
+  --data /path/to/interactions.csv --movies /path/to/ml-1m/movies.dat \
+  --output outputs/ml1m_hllm_1b --device cuda:0 --offload-optimizer
+```
+
+Item LLM 和 User LLM 都从 TinyLlama-1.1B 3T 初始化并联合微调。默认用种子 2022，参考官方 Books-512 设置训练 5 轮，每步 128 条用户序列和 512 个采样负例。数据切分、200 条历史窗口、全库过滤和验证选权重沿用上面的 MovieLens benchmark。训练进度和权重放在 `HLLM-1B/2022/`，测试结果写入输出目录的 `suite.yaml` 和 `suite.md`。需要调整微批大小等训练参数时，可用 `python -m benchmarks.full_runs.movielens_hllm_1b --help` 查看独立入口。 [官方 Books-512 脚本](https://github.com/bytedance/HLLM/blob/864f17221c04a2d3082d9a072df00616bc7e6dab/reproduce/HLLM-Books-neg512.sh)
+
+`--offload-optimizer` 在 GPU 上以 BF16 做前向和反传，将 FP32 AdamW 移到 CPU，并在输出目录用临时文件存放二阶动量。该模式需要支持 BF16 的 CUDA 卡，每个进程训练时约需 15 GiB 主存保存 FP32 主权重和一阶动量，另需约 8 GiB 临时磁盘空间。显存充足的单卡可省略该参数，让 AdamW 在 GPU 上更新。
+
+多卡通过 `torchrun` 启动，每个进程使用一张卡。
+
+```bash
+torchrun --standalone --nproc-per-node=2 -m benchmarks.full movielens_sequence \
+  --models HLLM-1B --data /path/to/interactions.csv --movies /path/to/ml-1m/movies.dat \
+  --output outputs/ml1m_hllm_1b_multi --device cuda
+```
+
+多卡按用户拆分每个全局批次，同一次更新仍共享 512 个负例。每张卡有一份完整模型和梯度，GPU AdamW 模式也在各卡保留一份优化器状态。加 `--offload-optimizer` 时，主存和临时文件按进程分配。验证、测试和保存结果由 rank 0 负责。
+
 ## 用自己的数据比较模型
 
 从仓库根目录运行。先按设备安装 PyTorch，再安装实验依赖。Criteo 和 AliExpress 的全量模板使用 PyArrow，需要加上 `--extra bigdata`。

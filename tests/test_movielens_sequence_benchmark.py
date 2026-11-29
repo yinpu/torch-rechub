@@ -1,0 +1,101 @@
+"""Regression checks for MovieLens splits and full-catalog ranking."""
+
+import pandas as pd
+import pytest
+import torch
+
+from benchmarks.full_runs.movielens import _Interactions, _rank_catalog
+from benchmarks.full_runs.movielens_sequence import _training_sequences
+
+
+def test_saved_split_reconstructs_the_same_histories_and_targets(tmp_path):
+    source = tmp_path / "ratings.dat"
+    source.write_text("1::40::3::40\n1::30::1::30\n1::20::5::20\n1::10::4::10\n1::20::5::40\n2::50::5::3\n", encoding="utf-8")
+    split = tmp_path / "interactions.csv"
+    data = _Interactions(source, "cpu", split_path=split)
+    restored = _Interactions(split, "cpu")
+
+    assert pd.read_csv(split)["split"].tolist() == ["context", "train", "train", "validation", "test"]
+    assert data.train.tolist() == [1, 2]
+    assert data.valid.tolist() == [3]
+    assert data.test.tolist() == [4]
+    assert data.features(data.train)["hist_movie_id"][:, -2:].tolist() == [[0, 1], [1, 2]]
+    assert data.features(torch.as_tensor(data.valid))["hist_movie_id"][0, -4:].tolist() == [0, 1, 2, 3]
+    assert data.features(torch.as_tensor(data.test))["hist_movie_id"][0, -4:].tolist() == [1, 2, 3, 4]
+    assert restored.item.tolist() == data.item.tolist()
+    assert (restored.test_seen != data.test_seen).nnz == 0
+
+
+def test_catalog_ranking_filters_all_seen_but_keeps_a_repeated_target(tmp_path):
+    source = tmp_path / "ratings.dat"
+    history = [10, 20] + [30] * 20 + [20]
+    ratings = [f"1::{movie}::4::{index}\n" for index, movie in enumerate(history)]
+    ratings.extend(["2::10::4::10\n", "2::20::4::20\n", "2::30::4::30\n", "2::40::4::40\n"])
+    source.write_text("".join(ratings), encoding="utf-8")
+    data = _Interactions(source, "cpu")
+    features = data.features(torch.as_tensor(data.test[:1]))
+    target = features["movie_id"]
+    scores = torch.tensor([[0.9, 0.4, 0.8, 0.3]])
+
+    ranks, aucs = _rank_catalog(scores, target, torch.arange(1, 5), data.test_seen[:1])
+
+    assert 1 not in features["hist_movie_id"]
+    assert ranks.tolist() == [1]
+    assert aucs.tolist() == [1.0]
+
+
+def test_user_sequence_supervises_only_the_truncated_training_window(tmp_path):
+    source = tmp_path / "ratings.dat"
+    ratings = [f"{user}::{movie}::4::{movie}\n" for user, length in [(1, 8), (2, 4)] for movie in range(1, length + 1)]
+    source.write_text("".join(ratings), encoding="utf-8")
+    split = tmp_path / "interactions.csv"
+    data = _Interactions(source, "cpu", split_path=split, history=3, user_sequence=True)
+
+    histories, labels = _training_sequences(data)
+
+    assert histories.tolist() == [[3, 4, 5], [0, 0, 1]]
+    assert labels.tolist() == [[4, 5, 6], [0, 0, 2]]
+    assert labels[labels.ne(0)].tolist() == data.item[data.train].tolist()
+    assert pd.read_csv(split).groupby("user_id")["split"].apply(list).tolist() == [
+        ["context",
+         "context",
+         "context",
+         "train",
+         "train",
+         "train",
+         "validation",
+         "test"],
+        ["context",
+         "train",
+         "validation",
+         "test"],
+    ]
+
+
+def test_tiger_beam_ranks_only_eligible_catalog_items(tmp_path):
+    pytest.importorskip("transformers")
+    from transformers import T5Config
+
+    from benchmarks.full_runs.movielens_tiger import TigerTrial
+    from torch_rechub.models.generative.tiger import TIGERModel
+
+    source = tmp_path / "ratings.dat"
+    source.write_text("1::1::4::1\n1::2::4::2\n1::3::4::3\n1::4::4::4\n", encoding="utf-8")
+    dataset = _Interactions(source, "cpu")
+    trial = TigerTrial(dataset, {"1": ["<a_0>", "<b_0>"], "2": ["<a_0>", "<b_1>"], "3": ["<a_1>", "<b_0>"], "4": ["<a_2>", "<b_0>"]}, tmp_path / "tokens")
+    config = T5Config(vocab_size=len(trial.tokenizer), d_model=16, d_kv=8, d_ff=32, num_layers=1, num_heads=2, decoder_start_token_id=trial.pad)
+    model = TIGERModel(config).eval()
+    history = torch.tensor([[0, 1, 2], [0, 2, 3]])
+    eligible = torch.tensor([[True, False, False, True], [False, True, True, False]])
+
+    with torch.no_grad():
+        predictions = trial._beam(model, history, eligible)
+        for user, allowed in enumerate(eligible):
+            candidates = torch.where(allowed)[0] + 1
+            codes = trial.item_codes[candidates]
+            labels = torch.cat((codes, codes.new_full((len(codes), 1), trial.eos)), dim=1)
+            input_ids, mask = trial._tokenize_history(history[user:user + 1].expand(len(codes), -1))
+            logits = model(input_ids=input_ids, attention_mask=mask, labels=labels, use_cache=False).logits
+            scores = logits.log_softmax(dim=-1).gather(2, labels[:, :, None]).sum(dim=1).squeeze(1)
+            assert predictions[user, :len(candidates)].tolist() == candidates[scores.argsort(descending=True)].tolist()
+            assert not predictions[user, len(candidates):].any()
