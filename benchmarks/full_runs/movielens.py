@@ -34,6 +34,7 @@ class _Interactions:
         user, users = pd.factorize(data.user_id, sort=True)
         item, items = pd.factorize(data.movie_id, sort=True)
         self.n_users, self.n_items = len(users), len(items)
+        self.user_ids = users.to_numpy()
         self.movie_ids = items.to_numpy()
         sizes = np.bincount(user)
         end = sizes.cumsum()

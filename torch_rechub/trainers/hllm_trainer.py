@@ -1,4 +1,4 @@
-"""Train an end-to-end HLLM with shared negatives and bounded activation memory."""
+"""Train an end-to-end hierarchical HLLM with shared negatives and bounded activation memory."""
 
 from pathlib import Path
 
@@ -6,13 +6,21 @@ import torch
 import torch.distributed as dist
 
 
+def _make_adamw(parameters, learning_rate, weight_decay):
+    """Build AdamW, preferring fused kernels when supported on the parameter device."""
+    try:
+        return torch.optim.AdamW(parameters, lr=learning_rate, weight_decay=weight_decay, fused=True)
+    except (RuntimeError, ValueError):
+        return torch.optim.AdamW(parameters, lr=learning_rate, weight_decay=weight_decay)
+
+
 class _CPUAdamW:
-    """Run PyTorch AdamW on FP32 CPU weights with a file-backed second moment."""
+    """Run PyTorch AdamW on FP32 CPU master weights with a file-backed second moment."""
 
     def __init__(self, parameters, directory, learning_rate, weight_decay):
         self.parameters = parameters
         self.masters = [parameter.detach().to("cpu", dtype=torch.float32, copy=True).requires_grad_() for parameter in parameters]
-        self.optimizer = torch.optim.AdamW(self.masters, lr=learning_rate, weight_decay=weight_decay, fused=True)
+        self.optimizer = _make_adamw(self.masters, learning_rate, weight_decay)
         count = sum(parameter.numel() for parameter in self.masters)
         state_path = Path(directory) / "exp_avg_sq"
         state_path.touch(exist_ok=False)
@@ -45,20 +53,62 @@ class _CPUAdamW:
 
 
 class HLLMTrainer:
-    """Apply one optimizer update per global batch of HLLM next-item targets.
+    """Trainer for end-to-end hierarchical :class:`~torch_rechub.models.generative.HLLMModel`.
 
-    The token table is left-padded and indexed by item ID. Row zero is reserved
-    for history and target padding. The caller supplies the histories, labels,
-    and one vector of shared negative IDs for each optimizer step. When a
-    distributed process group is active, every rank supplies the same global
-    batch and the trainer partitions its users across the ranks.
+    Applies one optimizer update per global batch of next-item targets while
+    bounding activation memory by micro-batching user sequences and re-encoding
+    unique items in deterministic chunks during backward pass.
+
+    Parameters
+    ----------
+    model : HLLMModel
+        End-to-end hierarchical ``HLLMModel`` initialized with ``item_llm`` and
+        ``user_llm``.
+    item_input_ids : torch.Tensor
+        Left-padded item token table of shape ``(vocab_size, max_len)`` with row
+        ``0`` reserved for padding.
+    item_attention_mask : torch.Tensor
+        Boolean mask matching ``item_input_ids``. Every real item (row ``>= 1``)
+        must contain at least one valid token.
+    item_batch_size : int, default=64
+        Number of unique items encoded per chunk.
+    micro_batch_size : int, default=8
+        Number of user sequences processed per user-tower micro-batch.
+    mixed_precision : bool, default=False
+        Enable BF16 autocast for Item LLM and User LLM forward passes.
+    learning_rate : float, default=1e-4
+        AdamW learning rate.
+    weight_decay : float, default=0.01
+        AdamW weight decay.
+    max_grad_norm : float, optional
+        If provided, clip global gradient norm before each optimizer step.
+    offload_directory : str or Path, optional
+        If provided, keep FP32 master weights and first moments on CPU and map
+        AdamW second moments to a file inside this directory.
     """
 
-    def __init__(self, model, item_input_ids, item_attention_mask, *, item_batch_size=64, micro_batch_size=8, mixed_precision=False, learning_rate=1e-4, weight_decay=0.01, offload_directory=None):
+    def __init__(
+        self,
+        model,
+        item_input_ids,
+        item_attention_mask,
+        *,
+        item_batch_size=64,
+        micro_batch_size=8,
+        mixed_precision=False,
+        learning_rate=1e-4,
+        weight_decay=0.01,
+        max_grad_norm=None,
+        offload_directory=None,
+    ):
+        if not getattr(model, "hierarchical", False):
+            raise ValueError("HLLMTrainer requires an end-to-end hierarchical HLLMModel (initialized with item_llm and user_llm). Use SeqTrainer for cached-embedding HLLMModel.")
         if item_input_ids.ndim != 2 or item_input_ids.shape != item_attention_mask.shape or item_input_ids.size(0) < 2:
             raise ValueError("Provide matching item token and attention mask tables with a padding row.")
         if item_batch_size < 1 or micro_batch_size < 1:
             raise ValueError("Item and user batch sizes must be positive.")
+        if max_grad_norm is not None and max_grad_norm <= 0:
+            raise ValueError("max_grad_norm must be positive when provided.")
         self.model = model
         self.device = model.item_token.device
         self.item_input_ids = item_input_ids.cpu()
@@ -69,6 +119,7 @@ class HLLMTrainer:
         self.item_batch_size = item_batch_size
         self.micro_batch_size = micro_batch_size
         self.mixed_precision = mixed_precision
+        self.max_grad_norm = max_grad_norm
         self.parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
         self.world_size = dist.get_world_size() if dist.is_available() and dist.is_initialized() else 1
         self.rank = dist.get_rank() if self.world_size > 1 else 0
@@ -78,7 +129,7 @@ class HLLMTrainer:
                     dist.broadcast(tensor, src=0)
         self._offload = None
         if offload_directory is None:
-            self.optimizer = torch.optim.AdamW(self.parameters, lr=learning_rate, weight_decay=weight_decay, fused=True)
+            self.optimizer = _make_adamw(self.parameters, learning_rate, weight_decay)
         else:
             self._offload = _CPUAdamW(self.parameters, offload_directory, learning_rate, weight_decay)
             self.optimizer = self._offload.optimizer
@@ -152,6 +203,8 @@ class HLLMTrainer:
 
     def step(self):
         """Apply one optimizer update and clear gradients."""
+        if self.max_grad_norm is not None:
+            torch.nn.utils.clip_grad_norm_(self.parameters, self.max_grad_norm)
         if self._offload is not None:
             self._offload.step()
         else:

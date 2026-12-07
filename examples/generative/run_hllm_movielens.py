@@ -172,7 +172,7 @@ def load_item_embeddings(data_dir, model_type='tinyllama'):
     return embeddings
 
 
-def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_decay, device, save_dir, seed, max_seq_len, loss_type='nce', d_model=None, num_negatives=128, accumulation_steps=1, amp=False, learn_temperature=False):
+def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_decay, device, save_dir, seed, max_seq_len, loss_type='nce', d_model=None, num_negatives=128, accumulation_steps=1, amp=False, learn_temperature=False, trainable_item_embeddings=False):
     """Main training and evaluation entry point."""
     torch.manual_seed(seed)
 
@@ -254,6 +254,7 @@ def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_deca
         dropout=0.1,
         project_items=True,
         learn_temperature=learn_temperature,
+        freeze_item_embeddings=not trainable_item_embeddings,
     )
     print(f"Number of parameters: {sum(p.numel() for p in model.parameters()):,}")
 
@@ -348,6 +349,7 @@ Examples:
     parser.add_argument('--accumulation_steps', type=int, default=1)
     parser.add_argument('--amp', action='store_true')
     parser.add_argument('--learn_temperature', action='store_true')
+    parser.add_argument('--trainable_item_embeddings', action='store_true', help='Fine-tune semantic-initialized item embeddings jointly with the user encoder')
 
     args = parser.parse_args()
 
@@ -370,5 +372,6 @@ Examples:
         args.num_negatives,
         args.accumulation_steps,
         args.amp,
-        args.learn_temperature
+        args.learn_temperature,
+        args.trainable_item_embeddings
     )

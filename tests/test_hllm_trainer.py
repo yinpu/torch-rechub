@@ -12,14 +12,14 @@ pytest.importorskip("transformers")
 
 from transformers import LlamaConfig, LlamaModel
 
-from torch_rechub.models.generative import HLLM1B
+from torch_rechub.models.generative import HLLMModel
 from torch_rechub.trainers import HLLMTrainer
 
 
 def _model(seed=17):
     torch.manual_seed(seed)
     config = LlamaConfig(vocab_size=12, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)
-    return HLLM1B(LlamaModel(config), LlamaModel(config), max_text_length=3)
+    return HLLMModel.from_backbones(LlamaModel(config), LlamaModel(config), max_text_length=3)
 
 
 def _batch():

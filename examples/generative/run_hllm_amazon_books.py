@@ -110,6 +110,7 @@ def main():
     parser.add_argument("--accumulation_steps", type=int, default=1)
     parser.add_argument("--amp", action="store_true")
     parser.add_argument("--learn_temperature", action="store_true")
+    parser.add_argument("--trainable_item_embeddings", action="store_true", help="Fine-tune semantic-initialized item embeddings jointly with the user encoder")
 
     args = parser.parse_args()
 
@@ -186,6 +187,7 @@ def main():
         use_time_embedding=True,
         project_items=True,
         learn_temperature=args.learn_temperature,
+        freeze_item_embeddings=not args.trainable_item_embeddings,
     )
 
     print("✅ Model created")

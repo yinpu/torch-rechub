@@ -79,3 +79,40 @@ def test_hllm_rejects_wrong_embedding_dim():
             n_layers=1,
             max_seq_len=3,
         )
+
+
+def test_hllm_trainable_item_embeddings_preserves_semantic_init_and_zero_pad():
+    item_embeddings = torch.randn(5, 4) * 5
+    item_embeddings[0] = torch.ones(4)
+    model = HLLMModel(
+        item_embeddings=item_embeddings,
+        vocab_size=5,
+        d_model=4,
+        n_heads=2,
+        n_layers=1,
+        max_seq_len=3,
+        freeze_item_embeddings=False,
+    )
+
+    assert isinstance(model.item_embeddings, torch.nn.Parameter)
+    assert torch.equal(model.item_embeddings[0], torch.zeros(4))
+    expected_row1 = torch.nn.functional.normalize(item_embeddings[1:2].float(), dim=-1)
+    assert torch.allclose(model.item_embeddings[1:2], expected_row1, atol=1e-6)
+
+    logits = model(torch.tensor([[0, 1, 2]]))
+    loss = logits.sum()
+    loss.backward()
+    assert model.item_embeddings.grad is not None
+    assert torch.equal(model.item_embeddings.grad[0], torch.zeros(4))
+    assert model.item_embeddings.grad[1:].norm() > 0
+
+
+def test_hllm_trainer_rejects_cached_embedding_model():
+    from torch_rechub.trainers import HLLMTrainer
+
+    item_embeddings = torch.randn(5, 4)
+    item_embeddings[0].zero_()
+    model = HLLMModel(item_embeddings=item_embeddings, vocab_size=5, d_model=4, n_heads=2, n_layers=1, max_seq_len=3)
+    item_ids = torch.tensor([[0, 0], [1, 2], [2, 3]])
+    with pytest.raises(ValueError, match="end-to-end hierarchical HLLMModel"):
+        HLLMTrainer(model, item_ids, item_ids.ne(0))

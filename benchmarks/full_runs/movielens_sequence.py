@@ -58,6 +58,7 @@ def _model(name, vocab_size, item_embeddings=None):
             use_time_embedding=False,
             temperature=TEMPERATURE,
             project_items=True,
+            freeze_item_embeddings=False,
         )
     raise ValueError(f"Unsupported sequence model: {name}")
 
@@ -226,23 +227,25 @@ def run(data, output, models, device, epochs=None, item_artifacts=None, hllm_1b=
         "models": {},
     }
     if any(name != "HLLM-1B" for name in models):
-        protocol.update(
-            {
-                "seeds": list(SEEDS),
-                "epochs_per_seed": epochs,
-                "batch_size": BATCH_SIZE,
-                "embedding_dim": EMBED_DIM,
-                "layers": LAYERS,
-                "heads": HEADS,
-                "dropout": DROPOUT,
-                "learning_rate": LEARNING_RATE,
-                "weight_decay": WEIGHT_DECAY,
-                "optimizer": "AdamW",
-            }
-        )
+        protocol.update({
+            "seeds": list(SEEDS),
+            "epochs_per_seed": epochs,
+            "optimizer": "AdamW",
+        })
     if {"SASRec", "HSTU", "HLLM"}.intersection(models):
-        protocol["temperature"] = TEMPERATURE
-        protocol["loss"] = "full-catalog cross entropy"
+        protocol.update({
+            "batch_size": BATCH_SIZE,
+            "embedding_dim": EMBED_DIM,
+            "layers": LAYERS,
+            "heads": HEADS,
+            "dropout": DROPOUT,
+            "learning_rate": LEARNING_RATE,
+            "weight_decay": WEIGHT_DECAY,
+            "temperature": TEMPERATURE,
+            "loss": "full-catalog cross entropy",
+        })
+    if "HLLM" in models:
+        protocol["hllm_item_embeddings"] = "trainable (semantic-initialized)"
     if hllm_1b is not None:
         protocol["hllm_1b"] = {"seeds": [hllm_1b.seed], "epochs_per_seed": hllm_1b.epochs, "world_size": world_size()}
     if item_embeddings is not None or semantic_ids is not None:

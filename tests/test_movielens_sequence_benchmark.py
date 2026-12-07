@@ -89,13 +89,34 @@ def test_tiger_beam_ranks_only_eligible_catalog_items(tmp_path):
     eligible = torch.tensor([[True, False, False, True], [False, True, True, False]])
 
     with torch.no_grad():
-        predictions = trial._beam(model, history, eligible)
+        predictions = trial._beam(model, history, eligible, user_indices=torch.tensor([0, 0]))
         for user, allowed in enumerate(eligible):
             candidates = torch.where(allowed)[0] + 1
             codes = trial.item_codes[candidates]
             labels = torch.cat((codes, codes.new_full((len(codes), 1), trial.eos)), dim=1)
-            input_ids, mask = trial._tokenize_history(history[user:user + 1].expand(len(codes), -1))
+            input_ids, mask = trial._tokenize_history(history[user:user + 1].expand(len(codes), -1), user_indices=torch.zeros(len(codes), dtype=torch.long))
             logits = model(input_ids=input_ids, attention_mask=mask, labels=labels, use_cache=False).logits
             scores = logits.log_softmax(dim=-1).gather(2, labels[:, :, None]).sum(dim=1).squeeze(1)
             assert predictions[user, :len(candidates)].tolist() == candidates[scores.argsort(descending=True)].tolist()
             assert not predictions[user, len(candidates):].any()
+
+
+def test_tiger_tokenize_history_right_pads_and_prepends_user_token(tmp_path):
+    pytest.importorskip("transformers")
+    from benchmarks.full_runs.movielens_tiger import TigerTrial
+
+    source = tmp_path / "ratings.dat"
+    source.write_text("10::1::4::1\n10::2::4::2\n10::3::4::3\n10::4::4::4\n", encoding="utf-8")
+    dataset = _Interactions(source, "cpu")
+    sids = {"1": ["<a_0>", "<b_0>"], "2": ["<a_0>", "<b_1>"], "3": ["<a_1>", "<b_0>"], "4": ["<a_2>", "<b_0>"]}
+    trial = TigerTrial(dataset, sids, tmp_path / "tokens", max_history=2, user_bucket_size=16)
+
+    history = torch.tensor([[0, 0, 1], [1, 2, 3]])
+    tokens, mask = trial._tokenize_history(history, user_indices=torch.tensor([0, 0]))
+    user_tok = trial.user_tokens[0].item()
+    # Row 0 has 1 item -> [user, a0, b0, eos, pad, pad]; row 1 truncated to last 2 items [2, 3] -> [user, code(2), code(3), eos]
+    assert tokens.shape == (2, 1 + 2 * 2 + 1)
+    assert tokens[0].tolist() == [user_tok, *trial.item_codes[1].tolist(), trial.eos, trial.pad, trial.pad]
+    assert mask[0].tolist() == [True, True, True, True, False, False]
+    assert tokens[1].tolist() == [user_tok, *trial.item_codes[2].tolist(), *trial.item_codes[3].tolist(), trial.eos]
+    assert mask[1].tolist() == [True, True, True, True, True, True]

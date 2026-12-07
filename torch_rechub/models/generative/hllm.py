@@ -11,14 +11,15 @@ from torch_rechub.utils.hstu_utils import RelPosBias
 
 class HLLMTransformerBlock(nn.Module):
     """Single HLLM Transformer block with self-attention and FFN.
-    
-    This block is similar to HSTULayer but designed for HLLM which uses
-    pre-computed item embeddings as input instead of learnable token embeddings.
-    
-    Args:
-        d_model (int): Hidden dimension.
-        n_heads (int): Number of attention heads.
-        dropout (float): Dropout rate.
+
+    Parameters
+    ----------
+    d_model : int, default=512
+        Hidden dimension.
+    n_heads : int, default=8
+        Number of attention heads.
+    dropout : float, default=0.1
+        Dropout rate.
     """
 
     def __init__(self, d_model=512, n_heads=8, dropout=0.1):
@@ -38,7 +39,13 @@ class HLLMTransformerBlock(nn.Module):
 
         # Feed-forward network
         ffn_hidden = 4 * d_model
-        self.ffn = nn.Sequential(nn.Linear(d_model, ffn_hidden), nn.ReLU(), nn.Dropout(dropout), nn.Linear(ffn_hidden, d_model), nn.Dropout(dropout))
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, ffn_hidden),
+            nn.ReLU(),
+            nn.Dropout(dropout),
+            nn.Linear(ffn_hidden, d_model),
+            nn.Dropout(dropout),
+        )
 
         # Layer normalization and dropout
         self.norm1 = nn.LayerNorm(d_model)
@@ -47,13 +54,20 @@ class HLLMTransformerBlock(nn.Module):
 
     def forward(self, x, rel_pos_bias=None, padding_mask=None):
         """Forward pass.
-        
-        Args:
-            x (Tensor): Input of shape (B, L, D).
-            rel_pos_bias (Tensor, optional): Relative position bias.
-            
-        Returns:
-            Tensor: Output of shape (B, L, D).
+
+        Parameters
+        ----------
+        x : torch.Tensor
+            Input tensor of shape ``(B, L, D)``.
+        rel_pos_bias : torch.Tensor, optional
+            Relative position bias broadcastable to ``(B, H, L, L)``.
+        padding_mask : torch.Tensor, optional
+            Boolean mask of shape ``(B, L)`` where ``True`` marks valid tokens.
+
+        Returns
+        -------
+        torch.Tensor
+            Encoded sequence of shape ``(B, L, D)``.
         """
         batch_size, seq_len, _ = x.shape
 
@@ -61,22 +75,17 @@ class HLLMTransformerBlock(nn.Module):
         residual = x
         x = self.norm1(x)
 
-        Q = self.W_Q(x)  # (B, L, D)
+        Q = self.W_Q(x)
         K = self.W_K(x)
         V = self.W_V(x)
 
-        # Reshape for multi-head attention
         Q = Q.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         K = K.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
         V = V.view(batch_size, seq_len, self.n_heads, self.head_dim).transpose(1, 2)
 
-        # Attention scores
         scores = torch.matmul(Q, K.transpose(-2, -1)) * self.scale
 
-        # Causal mask
         causal_mask = torch.tril(torch.ones(seq_len, seq_len, device=x.device, dtype=torch.bool))
-
-        # Add relative position bias if provided
         if rel_pos_bias is not None:
             scores = scores + rel_pos_bias
 
@@ -112,59 +121,88 @@ class HLLMTransformerBlock(nn.Module):
 class HLLMModel(nn.Module):
     """HLLM: Hierarchical Large Language Model for Recommendation.
 
-    This is a lightweight implementation of HLLM that uses pre-computed item
-    embeddings as input. The original ByteDance HLLM uses end-to-end training
-    with both Item LLM and User LLM, but this implementation focuses on the
-    sequence encoder for resource efficiency. By default it is an HLLM-inspired
-    baseline, not a pretrained User LLM or full end-to-end paper reproduction.
+    Supports both training regimes of ByteDance HLLM:
 
-    Architecture:
-        - Item Embeddings: Pre-computed using LLM (offline, frozen)
-          Format: "{item_prompt}title: {title}description: {description}"
-          where item_prompt = "Compress the following sentence into embedding: "
-        - User LLM: Transformer blocks that model user sequences (trainable)
-        - Scoring Head: Dot product between user representation and item embeddings
+    1. **End-to-end Hierarchical LLM mode** (paper HLLM): Pass separate causal
+       decoder backbones ``item_llm`` and ``user_llm`` (or use
+       :meth:`from_backbones`). The Item LLM appends a learned ``item_token`` to
+       tokenized item text to extract item embeddings, and the User LLM encodes
+       sequences of those embeddings via ``inputs_embeds`` with joint fine-tuning
+       under cosine NCE loss (:class:`~torch_rechub.trainers.HLLMTrainer`).
+    2. **Cached-embedding mode** (lightweight single-GPU baseline): Pass
+       pre-computed ``item_embeddings`` and ``vocab_size``. By default item
+       vectors stay frozen (``freeze_item_embeddings=True``); setting
+       ``freeze_item_embeddings=False`` lets semantic-initialized item vectors
+       adapt jointly with the user sequence encoder via
+       :class:`~torch_rechub.trainers.SeqTrainer`.
 
-    Reference:
-        ByteDance HLLM: https://github.com/bytedance/HLLM
+    Reference
+    ---------
+    Chen et al., "HLLM: Enhancing Sequential Recommendations via Hierarchical
+    Large Language Models for Item and User Modeling", 2024.
+    https://github.com/bytedance/HLLM
 
-    Args:
-        item_embeddings (Tensor or str): Pre-computed item embeddings of shape
-            (vocab_size, d_model), or path to a .pt file containing embeddings.
-            Row ``i`` must correspond to vocab token ``i`` and row 0 is PAD.
-        vocab_size (int): Vocabulary size including PAD.
-        d_model (int): Hidden dimension. Should match item embedding dimension.
-            Default: 512. TinyLlama uses 2048, Baichuan2 uses 4096.
-        n_heads (int): Number of attention heads. Default: 8.
-        n_layers (int): Number of transformer blocks. Default: 4.
-        max_seq_len (int): Maximum sequence length. Default: 256.
-            Official uses MAX_ITEM_LIST_LENGTH=50.
-        dropout (float): Dropout rate. Default: 0.1.
-        use_rel_pos_bias (bool): Whether to use relative position bias. Default: True.
-        use_time_embedding (bool): Whether to use time embeddings. Default: True.
-        num_time_buckets (int): Number of time buckets. Default: 2048.
-        time_bucket_fn (str): Time bucketization function ('sqrt' or 'log'). Default: 'sqrt'.
-        temperature (float): Temperature for cos-sim logits. Default: 0.07
-            (matches official ByteDance HLLM logit_scale = log(1/0.07)).
-            item_embeddings and user representation are both L2-normalized,
-            so logits = cos(x, emb) / temperature, bounded in [-1/T, +1/T].
-            Loss functions should be configured with their own temperature=1.0
-            to avoid double scaling.
-        user_model (nn.Module, optional): Supplied pretrained causal base model,
-            e.g. AutoModel, returning last_hidden_state from inputs_embeds.
-            Its hidden size must match d_model. A causal-LM vocabulary head is
-            not needed. No checkpoint is downloaded by this class.
-        project_items (bool): Default False preserves the dimension check.
-            True allows a small trainable projection from cached LLM embeddings
-            to d_model; this is a resource-saving approximation, not paper HLLM.
-        learn_temperature (bool): Default False preserves fixed temperature.
-            True learns a logit scale clamped to [1, 100], like the reference.
+    Parameters
+    ----------
+    item_embeddings : torch.Tensor or str, optional
+        Pre-computed item embeddings of shape ``(vocab_size, emb_dim)`` or path
+        to a ``.pt`` file (cached mode). Row ``i`` corresponds to token ``i``
+        and row ``0`` is PAD.
+    vocab_size : int, optional
+        Vocabulary size including PAD (cached mode).
+    d_model : int, default=512
+        Hidden dimension of the user encoder in cached mode. In hierarchical
+        mode, inferred from ``item_llm.config.hidden_size``.
+    n_heads : int, default=8
+        Number of attention heads for the scratch Transformer encoder.
+    n_layers : int, default=4
+        Number of scratch Transformer blocks.
+    max_seq_len : int, default=256
+        Maximum user history length in cached mode.
+    dropout : float, default=0.1
+        Dropout rate for the scratch Transformer encoder.
+    use_rel_pos_bias : bool, default=True
+        Whether to add relative position bias in scratch Transformer blocks.
+    use_time_embedding : bool, default=True
+        Whether to add time-difference bucket embeddings in cached mode.
+    num_time_buckets : int, default=2048
+        Number of time buckets in cached mode.
+    time_bucket_fn : {'sqrt', 'log'}, default='sqrt'
+        Time bucketization function in cached mode.
+    temperature : float, default=0.07
+        Initial temperature for cosine-similarity logits (matches official
+        ByteDance HLLM ``logit_scale = log(1 / 0.07)``).
+    user_model : nn.Module, optional
+        Supplied pretrained causal base model accepting ``inputs_embeds`` in
+        cached-embedding mode.
+    project_items : bool, default=False
+        Allow a trainable linear projection from cached ``item_embeddings``
+        dimension to ``d_model`` when dimensions differ.
+    learn_temperature : bool, default=False
+        Learn a clamped ``logit_scale`` parameter in ``[1, 100]`` in cached mode.
+        Always enabled in end-to-end hierarchical mode.
+    freeze_item_embeddings : bool, default=True
+        In cached mode, keep ``item_embeddings`` frozen as a buffer when
+        ``True``, or fine-tune them as a trainable ``nn.Parameter`` initialized
+        from the pre-computed text embeddings when ``False``.
+    item_llm : nn.Module, optional
+        Causal decoder backbone (e.g. ``LlamaModel``) for end-to-end Item LLM
+        encoding. Must be provided together with ``user_llm``.
+    user_llm : nn.Module, optional
+        Separate causal decoder backbone for end-to-end User LLM modeling. Must
+        be provided together with ``item_llm``.
+    max_text_length : int, default=256
+        Maximum item text length (excluding the appended ``item_token``) used
+        to right-align ``position_ids`` in hierarchical mode.
+    negative_threshold : float, default=0.99
+        Cosine similarity threshold above which sampled negatives are masked
+        as false negatives in :meth:`sampled_loss`.
     """
 
     def __init__(
         self,
-        item_embeddings,
-        vocab_size,
+        item_embeddings=None,
+        vocab_size=None,
         d_model=512,
         n_heads=8,
         n_layers=4,
@@ -177,11 +215,59 @@ class HLLMModel(nn.Module):
         temperature=0.07,
         user_model=None,
         project_items=False,
-        learn_temperature=False
+        learn_temperature=False,
+        freeze_item_embeddings=True,
+        item_llm=None,
+        user_llm=None,
+        max_text_length=256,
+        negative_threshold=0.99,
     ):
         super().__init__()
         if temperature <= 0:
             raise ValueError("temperature must be positive")
+
+        self.temperature = temperature
+        self.max_text_length = max_text_length
+        self.negative_threshold = negative_threshold
+
+        if item_llm is not None or user_llm is not None:
+            if item_embeddings is not None or user_model is not None:
+                raise ValueError("Specify either (item_llm, user_llm) for end-to-end HLLM or item_embeddings for cached mode, not both.")
+            if item_llm is None or user_llm is None or item_llm is user_llm:
+                raise ValueError("HLLM needs separate item_llm and user_llm decoders with matching hidden sizes.")
+            if item_llm.config.hidden_size != user_llm.config.hidden_size:
+                raise ValueError("HLLM needs separate decoders with matching hidden sizes.")
+
+            self.hierarchical = True
+            self.item_llm = item_llm
+            self.user_llm = user_llm
+            self.user_model = user_llm
+            self.vocab_size = vocab_size
+            self.d_model = item_llm.config.hidden_size
+            self.n_heads = None
+            self.n_layers = None
+            self.max_seq_len = max_seq_len
+            self.use_time_embedding = False
+            self.use_rel_pos_bias = False
+            self.num_time_buckets = num_time_buckets
+            self.time_bucket_fn = time_bucket_fn
+            self.freeze_item_embeddings = False
+
+            weights = item_llm.get_input_embeddings().weight
+            self.item_token = nn.Parameter(weights.new_empty(1, 1, self.d_model))
+            nn.init.normal_(self.item_token, std=0.02)
+            self.logit_scale = nn.Parameter(torch.tensor(math.log(1.0 / temperature), device=weights.device))
+            # The user decoder receives item features directly through inputs_embeds.
+            self.user_llm.get_input_embeddings().requires_grad_(False)
+            return
+
+        if item_embeddings is None or vocab_size is None:
+            raise ValueError("Cached HLLM mode requires both item_embeddings and vocab_size; pass item_llm and user_llm for end-to-end mode.")
+
+        self.hierarchical = False
+        self.item_llm = None
+        self.user_llm = None
+        self.item_token = None
         self.vocab_size = vocab_size
         self.d_model = d_model
         self.n_heads = n_heads
@@ -190,7 +276,7 @@ class HLLMModel(nn.Module):
         self.use_time_embedding = use_time_embedding
         self.num_time_buckets = num_time_buckets
         self.time_bucket_fn = time_bucket_fn
-        self.temperature = temperature
+        self.freeze_item_embeddings = freeze_item_embeddings
         self.logit_scale = nn.Parameter(torch.tensor(math.log(1.0 / temperature))) if learn_temperature else None
 
         # Load item embeddings
@@ -213,12 +299,17 @@ class HLLMModel(nn.Module):
 
         # Preserve raw input magnitudes for an external pretrained User LLM.
         # The historical small-encoder path keeps its normalized cache.
-        item_embeddings = item_embeddings.float()
+        item_embeddings = item_embeddings.float().clone()
         if user_model is None:
             item_embeddings = F.normalize(item_embeddings, dim=-1, eps=1e-8)
+        item_embeddings[0].zero_()
 
-        # Register as buffer (not trainable)
-        self.register_buffer('item_embeddings', item_embeddings)
+        if freeze_item_embeddings:
+            self.register_buffer('item_embeddings', item_embeddings)
+        else:
+            self.item_embeddings = nn.Parameter(item_embeddings)
+            # Keep row 0 (PAD) strictly zero throughout fine-tuning.
+            self.item_embeddings.register_hook(self._zero_pad_grad)
 
         # Positional embedding
         self.position_embedding = nn.Embedding(max_seq_len, d_model) if user_model is None else None
@@ -240,11 +331,28 @@ class HLLMModel(nn.Module):
 
         self._init_weights()
 
+    @classmethod
+    def from_backbones(cls, item_llm, user_llm, *, max_text_length=256, negative_threshold=0.99, temperature=0.07):
+        """Construct an end-to-end hierarchical HLLM from Item and User LLMs."""
+        return cls(
+            item_llm=item_llm,
+            user_llm=user_llm,
+            max_text_length=max_text_length,
+            negative_threshold=negative_threshold,
+            temperature=temperature,
+        )
+
+    @staticmethod
+    def _zero_pad_grad(grad):
+        grad = grad.clone()
+        grad[0].zero_()
+        return grad
+
     def _init_weights(self):
-        """Initialize model parameters."""
+        """Initialize trainable scratch parameters without touching pretrained or semantic weights."""
         for name, param in self.named_parameters():
-            if name.startswith('user_model.'):
-                continue  # Keep supplied pretrained weights (including LoRA).
+            if name in ('item_embeddings', 'item_token', 'logit_scale') or name.startswith(('user_model.', 'item_llm.', 'user_llm.')):
+                continue
             if 'weight' in name and len(param.shape) > 1:
                 nn.init.xavier_uniform_(param)
             elif 'bias' in name:
@@ -265,16 +373,101 @@ class HLLMModel(nn.Module):
         buckets = torch.clamp(buckets, min=0, max=self.num_time_buckets - 1)
         return buckets
 
-    def encode(self, seq_tokens, time_diffs=None):
-        """Encode history into states, masking PAD keys and PAD outputs.
-        
-        Args:
-            seq_tokens (Tensor): Item token IDs of shape (B, L).
-            time_diffs (Tensor, optional): Time differences in seconds of shape (B, L).
-            
-        Returns:
-            Tensor: States of shape (B, L, d_model).
+    def encode_items(self, input_ids, attention_mask):
+        """Encode tokenized item text by appending the learned ``item_token``.
+
+        Parameters
+        ----------
+        input_ids : torch.Tensor
+            Left-padded item token IDs of shape ``(B, T)``.
+        attention_mask : torch.Tensor
+            Boolean or binary mask of shape ``(B, T)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Item embeddings of shape ``(B, d_model)``.
         """
+        if not self.hierarchical:
+            raise RuntimeError("encode_items() requires end-to-end hierarchical mode (item_llm and user_llm).")
+        text = self.item_llm.get_input_embeddings()(input_ids)
+        inputs = torch.cat((text, self.item_token.expand(text.size(0), -1, -1)), dim=1)
+        mask = F.pad(attention_mask, (0, 1), value=True)
+        positions = torch.arange(self.max_text_length + 1 - inputs.size(1), self.max_text_length + 1, device=inputs.device)
+        return self.item_llm(inputs_embeds=inputs, attention_mask=mask, position_ids=positions.unsqueeze(0), use_cache=False).last_hidden_state[:, -1]
+
+    def encode_users(self, item_vectors, attention_mask):
+        """Encode sequences of item vectors with the causal User LLM.
+
+        Parameters
+        ----------
+        item_vectors : torch.Tensor
+            Sequence of item vectors of shape ``(B, L, d_model)``.
+        attention_mask : torch.Tensor
+            Attention mask of shape ``(B, L)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Hidden user states of shape ``(B, L, d_model)``.
+        """
+        decoder = self.user_llm if self.hierarchical else self.user_model
+        if decoder is None:
+            raise RuntimeError("encode_users() requires a causal user_llm / user_model backbone.")
+        dtype = decoder.get_input_embeddings().weight.dtype
+        return decoder(inputs_embeds=item_vectors.to(dtype), attention_mask=attention_mask, use_cache=False).last_hidden_state
+
+    @torch.no_grad()
+    def clamp_logit_scale(self):
+        """Constrain the learned score multiplier to the reference range ``[1, 100]``."""
+        if self.logit_scale is not None:
+            self.logit_scale.clamp_(0, math.log(100))
+
+    def sampled_loss(self, states, positives, negatives):
+        """Sum the cosine NCE loss over valid next-item targets with false-negative masking.
+
+        Parameters
+        ----------
+        states : torch.Tensor
+            User hidden states at valid target positions, shape ``(N, d_model)``.
+        positives : torch.Tensor
+            Positive target item vectors, shape ``(N, d_model)``.
+        negatives : torch.Tensor
+            Shared negative item vectors, shape ``(M, d_model)``.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar summed cross-entropy loss.
+        """
+        states = F.normalize(states.float(), dim=-1, eps=1e-8)
+        positives = F.normalize(positives.float(), dim=-1, eps=1e-8)
+        negatives = F.normalize(negatives.float(), dim=-1, eps=1e-8)
+        positive_logits = (states * positives).sum(dim=-1, keepdim=True)
+        negative_logits = states @ negatives.T
+        with torch.no_grad():
+            false_negatives = positives @ negatives.T > self.negative_threshold
+        scale = self.logit_scale.exp() if self.logit_scale is not None else (1.0 / self.temperature)
+        logits = torch.cat((positive_logits * scale, (negative_logits * scale).masked_fill(false_negatives, -torch.inf)), dim=1)
+        return F.cross_entropy(logits, states.new_zeros(states.size(0), dtype=torch.long), reduction="sum")
+
+    def encode(self, seq_tokens, time_diffs=None):
+        """Encode history into states in cached-embedding mode, masking PAD keys and outputs.
+
+        Parameters
+        ----------
+        seq_tokens : torch.Tensor
+            Item token IDs of shape ``(B, L)``.
+        time_diffs : torch.Tensor, optional
+            Time differences in seconds of shape ``(B, L)``.
+
+        Returns
+        -------
+        torch.Tensor
+            States of shape ``(B, L, d_model)``.
+        """
+        if self.hierarchical:
+            raise RuntimeError("Use encode_items() and encode_users() in end-to-end hierarchical mode.")
         batch_size, seq_len = seq_tokens.shape
         if seq_len > self.max_seq_len:
             raise ValueError("Sequence exceeds max_seq_len")
@@ -296,8 +489,8 @@ class HLLMModel(nn.Module):
 
         # Add positional embedding
         positions = torch.arange(seq_len, dtype=torch.long, device=seq_tokens.device)
-        pos_emb = self.position_embedding(positions)  # (L, D)
-        embeddings = item_emb + pos_emb.unsqueeze(0)  # (B, L, D)
+        pos_emb = self.position_embedding(positions)
+        embeddings = item_emb + pos_emb.unsqueeze(0)
 
         # Add time embedding if provided
         if self.use_time_embedding:
@@ -305,7 +498,7 @@ class HLLMModel(nn.Module):
                 time_diffs = torch.zeros(batch_size, seq_len, dtype=torch.long, device=seq_tokens.device)
 
             time_buckets = self._time_diff_to_bucket(time_diffs)
-            time_emb = self.time_embedding(time_buckets)  # (B, L, D)
+            time_emb = self.time_embedding(time_buckets)
             embeddings = embeddings + time_emb
 
         embeddings = self.dropout(embeddings)
@@ -323,14 +516,13 @@ class HLLMModel(nn.Module):
         return x
 
     def score_items(self, states, item_ids=None, paired=False):
-        """Cosine scores for all candidates, or one paired item per state."""
-        # Scoring head: cosine similarity with normalized item embeddings
-        # x: (B, L, D), item_embeddings: (V, D)
+        """Cosine scores for all candidates, or one paired item per state (cached mode)."""
+        if self.hierarchical:
+            raise RuntimeError("score_items() is only available in cached-embedding mode.")
         states = F.normalize(states.float(), dim=-1, eps=1e-8)
         items = self.get_item_embeddings(item_ids)
         if self.logit_scale is not None:
-            with torch.no_grad():
-                self.logit_scale.clamp_(0, math.log(100))
+            self.clamp_logit_scale()
             scale = self.logit_scale.exp()
         else:
             scale = 1.0 / self.temperature
@@ -339,10 +531,30 @@ class HLLMModel(nn.Module):
         return logits * scale
 
     def get_item_embeddings(self, item_ids=None):
-        """Normalized candidate vectors, including the optional projection."""
+        """Normalized candidate vectors in cached mode, including the optional projection."""
+        if self.hierarchical:
+            raise RuntimeError("get_item_embeddings() is only available in cached-embedding mode.")
         items = self.item_embeddings if item_ids is None else self.item_embeddings[item_ids]
         return F.normalize(self.item_projection(items).float(), dim=-1, eps=1e-8)
 
-    def forward(self, seq_tokens, time_diffs=None):
-        """Preserve the full-vocabulary forward API."""
+    def forward(self, *args, **kwargs):
+        """Forward pass dispatching by mode.
+
+        - Cached mode: ``forward(seq_tokens, time_diffs=None)`` returns
+          full-vocabulary logits ``(B, L, vocab_size)``.
+        - Hierarchical mode: ``forward(item_input_ids, item_attention_mask,
+          histories, targets, negatives)`` returns the summed sampled NCE loss.
+        """
+        if self.hierarchical:
+            return self._forward_hierarchical(*args, **kwargs)
+        return self._forward_cached(*args, **kwargs)
+
+    def _forward_cached(self, seq_tokens, time_diffs=None):
         return self.score_items(self.encode(seq_tokens, time_diffs))
+
+    def _forward_hierarchical(self, item_input_ids, item_attention_mask, histories, targets, negatives):
+        self.clamp_logit_scale()
+        items = F.pad(self.encode_items(item_input_ids, item_attention_mask), (0, 0, 1, 0))
+        states = self.encode_users(items[histories], histories.ne(0))
+        valid = targets.ne(0)
+        return self.sampled_loss(states[valid], items[targets[valid]], items[negatives])

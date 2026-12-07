@@ -18,7 +18,7 @@ from transformers import AutoTokenizer, LlamaModel, get_cosine_schedule_with_war
 from benchmarks.full_runs._distributed import benchmark_device, create_output_directory, is_primary, supports_bf16, world_size
 from benchmarks.full_runs.movielens import SEED, _rank_catalog, _ranking_metrics
 from benchmarks.full_runs.movielens_sequence import HISTORY_FEATURE
-from torch_rechub.models.generative import HLLM1B
+from torch_rechub.models.generative import HLLMModel
 from torch_rechub.trainers import HLLMTrainer
 
 MODEL_NAME = "HLLM-1B"
@@ -85,7 +85,7 @@ def _load_model(checkpoint, revision, device, offload, gradient_checkpointing):
             decoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     if item.config.attention_dropout or user.config.attention_dropout:
         raise ValueError("This runner requires dropout-free TinyLlama decoders for exact item re-encoding.")
-    return HLLM1B(item, user, TEXT_LENGTH)
+    return HLLMModel.from_backbones(item, user, max_text_length=TEXT_LENGTH)
 
 
 @torch.no_grad()
