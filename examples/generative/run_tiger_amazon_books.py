@@ -160,7 +160,7 @@ def train(args):
         config = T5Config.from_pretrained(args.base_model)
     else:
         tokenizer = TIGERModel.build_tokenizer(train_data.get_new_tokens(), args.model_max_length)
-        config = T5Config(d_model=128, d_kv=64, d_ff=1024, num_layers=4, num_decoder_layers=4, num_heads=6, dropout_rate=0.1, pad_token_id=0, eos_token_id=1, decoder_start_token_id=0)
+        config = T5Config(d_model=128, d_kv=64, d_ff=1024, num_layers=4, num_decoder_layers=4, num_heads=6, dropout_rate=0.1, initializer_factor=0.1, pad_token_id=0, eos_token_id=1, decoder_start_token_id=0)
     config.user_bucket_size = args.user_bucket_size
     config.semantic_ids_sha256 = hashlib.sha256(json.dumps(indices_json, sort_keys=True).encode("utf-8")).hexdigest()
 

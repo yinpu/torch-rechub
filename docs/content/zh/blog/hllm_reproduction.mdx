@@ -16,8 +16,9 @@ sidebar: {"label": "HLLM 复现说明"}
 
 | 模块 / 脚本路径 | 说明 |
 | :--- | :--- |
-| `torch_rechub/models/generative/hllm.py` | `HLLMTransformerBlock` 与 `HLLMModel` 主体实现 |
-| `torch_rechub/trainers/seq_trainer.py` | 通用序列训练器（支持 `nce`、`sampled_softmax`、`cross_entropy` 与混合精度 `amp`） |
+| `torch_rechub/models/generative/hllm.py` | 统一的 `HLLMModel`（同时支持离线缓存模式 `freeze_item_embeddings=True/False` 与端到端层次化双 LLM 模式 `HLLMModel.from_backbones`）及 `HLLMTransformerBlock` |
+| `torch_rechub/trainers/seq_trainer.py` | 离线缓存模式通用序列训练器（支持 `nce`、`sampled_softmax`、`cross_entropy` 与混合精度 `amp`） |
+| `torch_rechub/trainers/hllm_trainer.py` | 端到端层次化 `HLLMTrainer`（支持分块物品重编码、BF16 混合精度、可选 CPU AdamW 卸载与 `torchrun` 多卡训练） |
 | `examples/generative/data/ml-1m/preprocess_ml_hstu.py` | MovieLens-1M 交互序列切分与 `vocab.pkl` 构建脚本 |
 | `examples/generative/data/ml-1m/preprocess_hllm_data.py` | MovieLens 电影标题/题材文本拼接与 LLM 表征提取脚本 |
 | `examples/generative/run_hllm_movielens.py` | MovieLens-1M 训练与全库 Top-K 评估脚本 |
@@ -143,4 +144,4 @@ uv run --extra generative python examples/generative/run_hllm_amazon_books.py \
 ## 五、显存优化与对比说明 [#五、显存优化与对比说明]
 
 - **显存控制**：全词表打分模式（`nce` / `cross_entropy`）需物化 `[B, L, V]` 张量；在大词表场景下切换 `--loss_type sampled_softmax`、通过 `--d_model` 将 2048/4096 维原始文本向量线性降维后再输入用户 Transformer，并开启 `--amp` 与 `--accumulation_steps`，即可在单张 16 GB 消费级显卡上平稳训练。
-- **实现边界**：原论文在大规模集群上采用预训练 LLM 初始化用户编码器并与物品侧编码器端到端联合微调；本仓库实现聚焦于验证“冻结预提取 LLM 物品语义表征 + 轻量因果 Transformer 用户建模”在单卡环境下的特征增益与迁移效率。
+- **实现边界与端到端 HLLM-1B**：当物品文本较短（如 MovieLens 仅含片名与题材）时，冻结物品向量会显著限制协同过滤表达力；在离线缓存模式中可传入 `--trainable_item_embeddings`（即 `freeze_item_embeddings=False`）对语义初始化的物品向量表执行联合微调。如需运行论文原版的双塔端到端联合微调（`HLLMModel.from_backbones` + `HLLMTrainer` 驱动双 TinyLlama-1.1B），请参考 [`benchmarks/README.md`](https://github.com/datawhalechina/torch-rechub/blob/main/benchmarks/README.md) 中的 `HLLM-1B` 基准入口。

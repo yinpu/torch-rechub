@@ -120,3 +120,36 @@ def test_tiger_tokenize_history_right_pads_and_prepends_user_token(tmp_path):
     assert mask[0].tolist() == [True, True, True, True, False, False]
     assert tokens[1].tolist() == [user_tok, *trial.item_codes[2].tolist(), *trial.item_codes[3].tolist(), trial.eos]
     assert mask[1].tolist() == [True, True, True, True, True, True]
+
+
+def test_movielens_sequence_resolve_cli_options(tmp_path):
+    from types import SimpleNamespace
+
+    from benchmarks.full_runs.movielens_sequence import resolve_cli_options
+
+    movies = tmp_path / "movies.dat"
+    movies.write_text("1::Toy Story (1995)::Animation\n", encoding="utf-8")
+    base_args = SimpleNamespace(item_artifacts=None, movies=None, checkpoint=None, offload_optimizer=False, epochs=None)
+
+    options, report_epochs, output_name, exist_ok, distributed_allowed = resolve_cli_options(["SASRec", "HSTU"], {"epochs": 10}, base_args, 10)
+    assert options == {}
+    assert report_epochs == 10
+    assert output_name == "movielens_sequence"
+    assert exist_ok is True
+    assert distributed_allowed is False
+
+    with pytest.raises(ValueError, match="require --models HLLM-1B"):
+        resolve_cli_options(["SASRec"], {}, SimpleNamespace(item_artifacts=None, movies=movies, checkpoint=None, offload_optimizer=False, epochs=None), 10)
+
+    with pytest.raises(ValueError, match="requires --movies"):
+        resolve_cli_options(["HLLM-1B"], {}, base_args, 10)
+
+    pytest.importorskip("transformers")
+    hllm_args = SimpleNamespace(item_artifacts=None, movies=movies, checkpoint=None, offload_optimizer=True, epochs=None)
+    options, report_epochs, output_name, exist_ok, distributed_allowed = resolve_cli_options(["HLLM-1B"], {"hllm_1b_epochs": 5}, hllm_args, 10)
+    assert options["hllm_1b"].epochs == 5
+    assert options["hllm_1b"].offload_optimizer is True
+    assert report_epochs == 5
+    assert output_name == "movielens_sequence_hllm_1b"
+    assert exist_ok is False
+    assert distributed_allowed is True

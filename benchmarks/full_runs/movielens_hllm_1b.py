@@ -11,7 +11,6 @@ from pathlib import Path
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
 import yaml
 from transformers import AutoTokenizer, LlamaModel, get_cosine_schedule_with_warmup
 
@@ -94,7 +93,7 @@ def _evaluate(trainer, data, rows, seen, batch_size):
     model.eval()
     movie_ids = torch.arange(1, data.n_items + 1, device=device)
     vectors = trainer.item_vectors(movie_ids)
-    catalog = F.normalize(vectors[1:], dim=-1)
+    catalog = vectors[1:]
     ranks, aucs = [], []
     for start in range(0, len(rows), batch_size):
         end = start + batch_size
@@ -103,7 +102,7 @@ def _evaluate(trainer, data, rows, seen, batch_size):
         history = history[:, -history.count_nonzero(dim=1).max().item():]
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=trainer.mixed_precision):
             states = model.encode_users(vectors[history], history.ne(0))[:, -1]
-        scores = F.normalize(states.float(), dim=-1) @ catalog.T
+        scores = model.score_items(states, item_vectors=catalog)
         rank, auc = _rank_catalog(scores, features["movie_id"], movie_ids, seen[start:end])
         ranks.append(rank)
         aucs.append(auc)

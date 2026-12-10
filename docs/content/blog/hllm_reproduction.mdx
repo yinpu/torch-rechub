@@ -16,8 +16,9 @@ To avoid backpropagating through billions of language model parameters on one ma
 
 | Module or script | Purpose |
 | :--- | :--- |
-| `torch_rechub/models/generative/hllm.py` | Implementations of `HLLMTransformerBlock` and `HLLMModel`. |
-| `torch_rechub/trainers/seq_trainer.py` | Shared sequence trainer supporting `nce`, `sampled_softmax`, `cross_entropy`, and mixed precision (`amp`). |
+| `torch_rechub/models/generative/hllm.py` | Unified `HLLMModel` supporting both cached-embedding mode (`freeze_item_embeddings=True/False`) and end-to-end hierarchical Item LLM + User LLM mode (`HLLMModel.from_backbones`), plus `HLLMTransformerBlock`. |
+| `torch_rechub/trainers/seq_trainer.py` | Shared sequence trainer for cached-embedding `HLLMModel` (`nce`, `sampled_softmax`, `cross_entropy`, `amp`). |
+| `torch_rechub/trainers/hllm_trainer.py` | End-to-end hierarchical `HLLMTrainer` with chunked item re-encoding, BF16 mixed precision, optional CPU AdamW offload, and multi-GPU `torchrun` support. |
 | `examples/generative/data/ml-1m/preprocess_ml_hstu.py` | Split MovieLens-1M interaction sequences and build `vocab.pkl`. |
 | `examples/generative/data/ml-1m/preprocess_hllm_data.py` | Combine movie titles and genres and extract their LLM representations. |
 | `examples/generative/run_hllm_movielens.py` | Train on MovieLens-1M and evaluate full-catalog Top-K retrieval. |
@@ -143,4 +144,4 @@ uv run --extra generative python examples/generative/run_hllm_amazon_books.py \
 ## 5. GPU memory and scope of the reproduction [#_5-gpu-memory-and-scope-of-the-reproduction]
 
 - **GPU memory.** Full-vocabulary scoring (`nce` or `cross_entropy`) materializes a `[B, L, V]` tensor. With a large vocabulary, switch to `--loss_type sampled_softmax` and use `--d_model` to project the original 2048- or 4096-dimensional text vectors to a smaller dimension before the user Transformer. Enabling `--amp` and `--accumulation_steps` makes training practical on a single 16 GB consumer GPU.
-- **Scope.** The paper initializes the user encoder from a pretrained LLM and fine-tunes it jointly with the item encoder on a large cluster. This implementation focuses on the feature gains and transfer efficiency of combining frozen, pre-extracted LLM item representations with a lightweight causal user Transformer on a single GPU.
+- **Scope and end-to-end HLLM-1B.** When item text is short (for example, MovieLens titles and genres), keeping item embeddings frozen restricts collaborative capacity; pass `--trainable_item_embeddings` (i.e. `freeze_item_embeddings=False`) in cached mode to fine-tune the semantic-initialized item table jointly with the user encoder. To run the paper's full end-to-end dual-LLM training (`HLLMModel.from_backbones` + `HLLMTrainer` with two TinyLlama-1.1B towers), see the `HLLM-1B` entry in [`benchmarks/README.md`](https://github.com/datawhalechina/torch-rechub/blob/main/benchmarks/README.md).

@@ -36,8 +36,8 @@ def main():
     parser.add_argument("--checkpoint", type=Path, help="Local TinyLlama checkpoint for HLLM-1B.")
     parser.add_argument("--offload-optimizer", action="store_true", help="Use FP32 CPU AdamW for HLLM-1B.")
     args = parser.parse_args()
-    if args.item_artifacts is not None and args.dataset != "movielens_sequence":
-        parser.error("--item-artifacts is only supported by movielens_sequence.")
+    if args.dataset != "movielens_sequence" and any(v is not None and v is not False for v in (args.item_artifacts, args.movies, args.checkpoint, args.offload_optimizer)):
+        parser.error("--item-artifacts, --movies, --checkpoint and --offload-optimizer are only supported by movielens_sequence.")
 
     with args.config.open(encoding="utf-8") as source:
         config = yaml.safe_load(source)[args.dataset]
@@ -58,47 +58,33 @@ def main():
     if epochs is not None and (type(epochs) is not int or epochs < 1):
         parser.error("epochs must be a positive integer")
 
-    options = {} if args.item_artifacts is None else {"item_artifacts": args.item_artifacts.resolve()}
-    report_epochs = epochs
-    output_name = args.dataset
-    if "HLLM-1B" in models:
-        if args.movies is None:
-            parser.error("HLLM-1B requires --movies pointing to movies.dat.")
-        try:
-            from benchmarks.full_runs.movielens_hllm_1b import HLLM1BConfig
-        except ModuleNotFoundError as exc:
-            if exc.name != "transformers":
-                raise
-            parser.error("HLLM-1B requires the generative dependencies. Install with uv sync --extra benchmark --extra generative.")
-        try:
-            hllm_epochs = args.epochs if args.epochs is not None else config.get("hllm_1b_epochs", HLLM1BConfig.epochs)
-            options["hllm_1b"] = HLLM1BConfig(args.movies.resolve(), checkpoint=args.checkpoint, epochs=hllm_epochs, offload_optimizer=args.offload_optimizer)
-        except ValueError as exc:
-            parser.error(str(exc))
-        report_epochs = hllm_epochs if len(models) == 1 or hllm_epochs == epochs else None
-        output_name = "movielens_sequence_hllm_1b"
-    elif args.movies is not None or args.checkpoint is not None or args.offload_optimizer:
-        parser.error("--movies, --checkpoint and --offload-optimizer require --models HLLM-1B.")
-
-    from benchmarks.full_runs._distributed import benchmark_device, create_output_directory, distributed_requested, is_primary, world_size
-    from benchmarks.runner import collect_run_metadata
-
-    if distributed_requested() and models != ["HLLM-1B"]:
-        parser.error("torchrun requires a run with only --models HLLM-1B.")
-    output = args.output or Path("benchmark_results") / "full" / output_name
     try:
         experiment = importlib.import_module(f"benchmarks.full_runs.{args.dataset}")
     except ModuleNotFoundError as exc:
         if exc.name == "pyarrow":
             parser.error(f"{args.dataset} requires PyArrow. Install it with uv sync --extra benchmark --extra bigdata.")
         raise
+
+    options, report_epochs, output_name, exist_ok, distributed_allowed = {}, epochs, args.dataset, True, False
+    if hasattr(experiment, "resolve_cli_options"):
+        try:
+            options, report_epochs, output_name, exist_ok, distributed_allowed = experiment.resolve_cli_options(models, config, args, epochs)
+        except ValueError as exc:
+            parser.error(str(exc))
+
+    from benchmarks.full_runs._distributed import benchmark_device, create_output_directory, distributed_requested, is_primary, world_size
+    from benchmarks.runner import collect_run_metadata
+
+    if distributed_requested() and not distributed_allowed:
+        parser.error("torchrun requires a distributed-capable single-model run (e.g. movielens_sequence --models HLLM-1B).")
+    output = args.output or Path("benchmark_results") / "full" / output_name
     with benchmark_device(args.device) as device:
         try:
-            create_output_directory(output, exist_ok="HLLM-1B" not in models)
+            create_output_directory(output, exist_ok=exist_ok)
         except FileExistsError:
-            if "HLLM-1B" not in models:
+            if exist_ok:
                 raise
-            parser.error(f"HLLM-1B requires a new output directory: {output}")
+            parser.error(f"This run requires a new output directory: {output}")
         primary = is_primary()
         metadata = collect_run_metadata() if primary else None
         metrics = experiment.run(data, output.resolve(), models, str(device), epochs=epochs, **options)

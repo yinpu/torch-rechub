@@ -116,3 +116,41 @@ def test_hllm_trainer_rejects_cached_embedding_model():
     item_ids = torch.tensor([[0, 0], [1, 2], [2, 3]])
     with pytest.raises(ValueError, match="end-to-end hierarchical HLLMModel"):
         HLLMTrainer(model, item_ids, item_ids.ne(0))
+
+
+def test_hllm_hierarchical_score_items_and_input_validation():
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.LlamaConfig(vocab_size=12, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)
+    model = HLLMModel.from_backbones(transformers.LlamaModel(cfg), transformers.LlamaModel(cfg), max_text_length=3)
+
+    with pytest.raises(ValueError, match="exceeds max_text_length"):
+        model.encode_items(torch.ones(2, 4, dtype=torch.long), torch.ones(2, 4, dtype=torch.bool))
+    with pytest.raises(ValueError, match="matching shapes"):
+        model.encode_items(torch.ones(2, 3, dtype=torch.long), torch.ones(2, 2, dtype=torch.bool))
+    with pytest.raises(ValueError, match="matching attention_mask"):
+        model.encode_users(torch.randn(2, 3, 16), torch.ones(2, 2, dtype=torch.bool))
+
+    states = torch.randn(2, 16)
+    catalog = torch.randn(5, 16)
+    scores = model.score_items(states, item_vectors=catalog)
+    expected = (torch.nn.functional.normalize(states, dim=-1) @ torch.nn.functional.normalize(catalog, dim=-1).t()) * model.logit_scale.exp()
+    assert scores.shape == (2, 5)
+    torch.testing.assert_close(scores, expected)
+    paired = model.score_items(states, item_ids=torch.tensor([1, 3]), paired=True, item_vectors=catalog)
+    torch.testing.assert_close(paired, torch.stack([expected[0, 1], expected[1, 3]]))
+
+
+def test_hllm_cached_user_model_with_gradient_checkpointing_and_projection():
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.LlamaConfig(vocab_size=12, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)
+    user_llm = transformers.LlamaModel(cfg)
+    user_llm.gradient_checkpointing_enable()
+    emb = torch.randn(6, 24)
+    emb[0].zero_()
+    model = HLLMModel(item_embeddings=emb, vocab_size=6, d_model=16, user_model=user_llm, project_items=True, freeze_item_embeddings=False)
+    model.train()
+    logits = model(torch.tensor([[0, 1, 2], [1, 3, 4]]))
+    assert logits.shape == (2, 3, 6)
+    logits.sum().backward()
+    assert model.item_embeddings.grad is not None
+    assert torch.equal(model.item_embeddings.grad[0], torch.zeros(24))

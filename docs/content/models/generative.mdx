@@ -21,7 +21,7 @@ Advances in large models and autoregressive sequence architectures have made **g
 | Model | Approach | Main inputs | Output | Training and further reading |
 | :--- | :--- | :--- | :--- | :--- |
 | `HSTUModel` | Autoregressive hierarchical sequential transduction | Item ID sequence `seq_tokens` and relative time differences `time_diffs` in seconds | Vocabulary scores of shape `(B, L, vocab_size)` | `SeqTrainer` · [Reproducing HSTU](/blog/hstu_reproduction) |
-| `HLLMModel` | Precomputed LLM text representations and a causal Transformer | Item ID sequence and a frozen matrix of precomputed item text embeddings | Temperature-scaled cosine logits of shape `(B, L, vocab_size)` | `SeqTrainer` · [Reproducing HLLM](/blog/hllm_reproduction) |
+| `HLLMModel` | Precomputed LLM text representations (frozen or trainable) or end-to-end hierarchical Item LLM + User LLM (`from_backbones`) | Item ID sequence + precomputed item matrix (cached mode), or tokenized item text + user histories (hierarchical mode) | Temperature-scaled cosine logits `(B, L, vocab_size)` or sampled NCE loss | `SeqTrainer` / `HLLMTrainer` · [Reproducing HLLM](/blog/hllm_reproduction) |
 | `RQVAEModel` | Multi-stage residual vector quantization (codebook learning) | Precomputed dense text or multimodal item representations `(N_items, D_in)` | Reconstructed vectors, quantization loss, and an exported semantic ID dictionary | `RQVAETrainer` · [Reproducing TIGER](/blog/tiger_reproduction) |
 | `TIGERModel` | Autoregressive retrieval with semantic IDs | Historical interactions mapped to semantic ID tokens | Top-K semantic IDs decoded with constrained beam search | Hugging Face/PyTorch loop · [Reproducing TIGER](/blog/tiger_reproduction) |
 
@@ -76,7 +76,10 @@ logits = model(seq_tokens, time_diffs)     # Output shape: [4, 50, 5000]
 
 ## 2. HLLMModel [#_2-hllmmodel]
 
-**HLLM (Hierarchical Large Language Model for Recommendation)** uses a pretrained language model to encode rich item text, such as movie titles and genres or book titles and descriptions. To support efficient single-GPU experiments, the implementation separates **offline item text encoding** from **training the user-side causal Transformer**. An LLM extracts the final token representation of each item and saves the vectors as a `.pt` matrix. During training, the item table stays frozen while the user encoder aggregates the history and computes temperature-scaled cosine similarity.
+**HLLM (Hierarchical Large Language Model for Recommendation)** uses a pretrained language model to encode rich item text, such as movie titles and genres or book titles and descriptions. `HLLMModel` supports two unified regimes in a single class:
+
+1. **Cached-embedding mode (single-GPU lightweight baseline)** — Load offline-extracted item vectors `item_embeddings` (`[vocab_size, d_item]`) and train a causal user Transformer with `SeqTrainer`. Set `freeze_item_embeddings=False` to fine-tune the semantic-initialized item vectors jointly with the user encoder (recommended when collaborative signals dominate short item text such as MovieLens titles and genres).
+2. **End-to-end hierarchical LLM mode (paper HLLM)** — Construct with `HLLMModel.from_backbones(item_llm, user_llm)` using two separate causal LLM decoders (for example, TinyLlama-1.1B). The Item LLM appends a learned `item_token` to tokenized item text, and the User LLM encodes sequences of item representations with joint fine-tuning via `HLLMTrainer` (supporting BF16 mixed precision, item re-encoding, CPU AdamW offload, and `torchrun` multi-GPU training).
 
 :::warning[Align vocabulary indices with matrix rows]
 `item_embeddings` must have shape `[vocab_size, d_item]`. Row `0` is the zero vector for padding. **Row `i` must contain the text embedding of the item whose sequence vocabulary ID is `i`.** A mismatch with the `seq_tokens` encoding dictionary leaves the tensor shapes valid, but associates the sequence with the wrong items.
@@ -115,7 +118,21 @@ logits = model(seq_tokens, time_diffs)  # Output shape: [16, 50, vocab_size]
 | `n_heads` / `n_layers` | `int` | Number of heads / layers in the causal Transformer | `8` / `4` |
 | `max_seq_len` | `int` | Maximum supported sequence length | `256` |
 | `use_rel_pos_bias` / `use_time_embedding` | `bool` | Enable relative position attention bias / time-difference embeddings at the input | `True` / `True` |
-| `temperature` | `float` | Temperature $$\tau$$ used to divide normalized cosine scores | `0.07` |
+| `freeze_item_embeddings` | `bool` | Keep `item_embeddings` frozen (`True`) or fine-tune them as a trainable `nn.Parameter` initialized from text vectors (`False`) in cached mode | `True` |
+| `item_llm` / `user_llm` | `nn.Module` | Separate causal LLM backbones for end-to-end hierarchical mode (or construct via `HLLMModel.from_backbones(item_llm, user_llm)`) | `None` |
+| `max_text_length` | `int` | Maximum item text token length in end-to-end hierarchical mode | `256` |
+| `temperature` | `float` | Temperature $$\tau$$ used to divide normalized cosine scores (initial `logit_scale = log(1 / temperature)` when learned) | `0.07` |
+
+```python
+from transformers import LlamaModel
+from torch_rechub.models.generative import HLLMModel
+from torch_rechub.trainers import HLLMTrainer
+
+# End-to-end hierarchical HLLM (paper regime)
+item_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
+user_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
+model = HLLMModel.from_backbones(item_llm, user_llm, max_text_length=256)
+```
 
 **Paper:** Chen, Junyi, et al. *"HLLM: Enhancing Sequential Recommendations via Hierarchical Large Language Models for Item and User Modeling."* arXiv:2409.12740 (2024).
 

@@ -6,6 +6,21 @@ from transformers.models.t5.modeling_t5 import T5ForConditionalGeneration
 
 
 class TIGERModel(T5ForConditionalGeneration):
+    """TIGER: Transformer Index for Generative Recommenders.
+
+    Extends ``T5ForConditionalGeneration`` with an offline semantic-ID
+    vocabulary builder and temperature-scaled sequence cross-entropy loss.
+
+    Reference
+    ---------
+    Rajput et al., "Recommender Systems with Generative Retrieval", NeurIPS 2023.
+
+    Parameters
+    ----------
+    config : T5Config
+        Hugging Face T5 configuration defining the encoder-decoder architecture
+        and semantic-token vocabulary size.
+    """
 
     def __init__(self, config: T5Config):
 
@@ -22,6 +37,13 @@ class TIGERModel(T5ForConditionalGeneration):
         self.temperature = 1.0
 
     def set_hyper(self, temperature):
+        """Set the logit temperature applied in :meth:`ranking_loss`.
+
+        Parameters
+        ----------
+        temperature : float
+            Positive temperature scalar dividing decoder logits.
+        """
         if temperature <= 0:
             raise ValueError("temperature must be positive")
         self.temperature = temperature
@@ -47,6 +69,20 @@ class TIGERModel(T5ForConditionalGeneration):
         return tokenizer
 
     def ranking_loss(self, lm_logits, labels):
+        """Compute temperature-scaled cross-entropy over target semantic tokens.
+
+        Parameters
+        ----------
+        lm_logits : torch.Tensor
+            Decoder vocabulary logits of shape ``(B, T, V)``.
+        labels : torch.Tensor or None
+            Target token IDs of shape ``(B, T)`` with ``-100`` ignored.
+
+        Returns
+        -------
+        torch.Tensor or None
+            Scalar loss tensor when ``labels`` is provided, otherwise ``None``.
+        """
         loss = None
         if labels is not None:
             t_logits = lm_logits / self.temperature

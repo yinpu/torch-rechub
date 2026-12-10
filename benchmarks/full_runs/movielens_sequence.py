@@ -191,6 +191,33 @@ def _read_item_artifacts(directory, dataset, models):
     return item_embeddings, semantic_ids, fingerprints
 
 
+def resolve_cli_options(models, config, args, epochs):
+    """Validate and assemble ``movielens_sequence`` CLI options for ``benchmarks.full``."""
+    options = {} if args.item_artifacts is None else {"item_artifacts": args.item_artifacts.resolve()}
+    report_epochs = epochs
+    output_name = "movielens_sequence"
+    exist_ok = True
+    distributed_allowed = False
+    if "HLLM-1B" in models:
+        if args.movies is None:
+            raise ValueError("HLLM-1B requires --movies pointing to movies.dat.")
+        try:
+            from benchmarks.full_runs.movielens_hllm_1b import HLLM1BConfig
+        except ModuleNotFoundError as exc:
+            if exc.name != "transformers":
+                raise
+            raise ValueError("HLLM-1B requires the generative dependencies. Install with uv sync --extra benchmark --extra generative.") from exc
+        hllm_epochs = args.epochs if args.epochs is not None else config.get("hllm_1b_epochs", HLLM1BConfig.epochs)
+        options["hllm_1b"] = HLLM1BConfig(args.movies.resolve(), checkpoint=args.checkpoint, epochs=hllm_epochs, offload_optimizer=args.offload_optimizer)
+        report_epochs = hllm_epochs if len(models) == 1 or hllm_epochs == epochs else None
+        output_name = "movielens_sequence_hllm_1b"
+        exist_ok = False
+        distributed_allowed = list(models) == ["HLLM-1B"]
+    elif args.movies is not None or args.checkpoint is not None or args.offload_optimizer:
+        raise ValueError("--movies, --checkpoint and --offload-optimizer require --models HLLM-1B.")
+    return options, report_epochs, output_name, exist_ok, distributed_allowed
+
+
 def run(data, output, models, device, epochs=None, item_artifacts=None, hllm_1b=None):
     if "HLLM-1B" in models and hllm_1b is None:
         raise ValueError("HLLM-1B needs its movie metadata and training settings.")
@@ -233,17 +260,19 @@ def run(data, output, models, device, epochs=None, item_artifacts=None, hllm_1b=
             "optimizer": "AdamW",
         })
     if {"SASRec", "HSTU", "HLLM"}.intersection(models):
-        protocol.update({
-            "batch_size": BATCH_SIZE,
-            "embedding_dim": EMBED_DIM,
-            "layers": LAYERS,
-            "heads": HEADS,
-            "dropout": DROPOUT,
-            "learning_rate": LEARNING_RATE,
-            "weight_decay": WEIGHT_DECAY,
-            "temperature": TEMPERATURE,
-            "loss": "full-catalog cross entropy",
-        })
+        protocol.update(
+            {
+                "batch_size": BATCH_SIZE,
+                "embedding_dim": EMBED_DIM,
+                "layers": LAYERS,
+                "heads": HEADS,
+                "dropout": DROPOUT,
+                "learning_rate": LEARNING_RATE,
+                "weight_decay": WEIGHT_DECAY,
+                "temperature": TEMPERATURE,
+                "loss": "full-catalog cross entropy",
+            }
+        )
     if "HLLM" in models:
         protocol["hllm_item_embeddings"] = "trainable (semantic-initialized)"
     if hllm_1b is not None:

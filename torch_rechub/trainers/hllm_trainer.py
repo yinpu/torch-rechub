@@ -153,7 +153,19 @@ class HLLMTrainer:
         return vectors
 
     def item_vectors(self, item_ids):
-        """Encode selected real items into a table indexed by catalog IDs."""
+        """Encode selected real items into a table indexed by catalog IDs.
+
+        Parameters
+        ----------
+        item_ids : torch.Tensor
+            1D tensor of 1-based item catalog IDs to encode.
+
+        Returns
+        -------
+        torch.Tensor
+            Dense table of shape ``(vocab_size, d_model)`` containing encoded
+            item vectors at ``item_ids`` and zeros elsewhere.
+        """
         return self._item_vectors(self._item_batches(item_ids))
 
     def _backward(self, histories, labels, negatives, target_count):
@@ -180,7 +192,22 @@ class HLLMTrainer:
         return total_loss
 
     def backward(self, histories, labels, negatives):
-        """Populate gradients for one global step and return the summed loss and target count."""
+        """Populate gradients for one global step and return the summed loss and target count.
+
+        Parameters
+        ----------
+        histories : torch.Tensor
+            Left-padded item ID histories of shape ``(B, L)``.
+        labels : torch.Tensor
+            Shifted next-item target IDs of shape ``(B, L)`` with ``0`` for PAD.
+        negatives : torch.Tensor
+            Shared negative item IDs of shape ``(M,)``.
+
+        Returns
+        -------
+        tuple[float, int]
+            ``(summed_loss, target_count)`` across the global batch.
+        """
         target_count = labels.count_nonzero().item()
         if not target_count:
             raise ValueError("The global training batch has no next-item targets.")
@@ -210,3 +237,24 @@ class HLLMTrainer:
         else:
             self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
+
+    def train_step(self, histories, labels, negatives):
+        """Run one full global backward pass and optimizer step.
+
+        Parameters
+        ----------
+        histories : torch.Tensor
+            Left-padded item ID histories of shape ``(B, L)``.
+        labels : torch.Tensor
+            Shifted next-item target IDs of shape ``(B, L)`` with ``0`` for PAD.
+        negatives : torch.Tensor
+            Shared negative item IDs of shape ``(M,)``.
+
+        Returns
+        -------
+        tuple[float, int]
+            ``(summed_loss, target_count)`` across the global batch.
+        """
+        loss, target_count = self.backward(histories, labels, negatives)
+        self.step()
+        return loss, target_count

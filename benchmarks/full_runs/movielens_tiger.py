@@ -11,17 +11,22 @@ from benchmarks.full_runs.movielens import _ranking_metrics
 from torch_rechub.models.generative.tiger import TIGERModel
 
 # TIGER paper (Rajput et al., NeurIPS 2023) T5 encoder-decoder settings.
+# Hugging Face T5Config defaults to initializer_factor=1.0 (std=1.0 embeddings,
+# tailored for Adafactor's RMS-scaled updates). With AdamW, scaling down
+# initializer_factor to 0.1 prevents embedding noise from stalling early
+# semantic-code composition.
 TIGER_D_MODEL = 128
 TIGER_D_KV = 64
 TIGER_D_FF = 1024
 TIGER_NUM_LAYERS = 4
 TIGER_NUM_HEADS = 6
 TIGER_DROPOUT = 0.1
+TIGER_INITIALIZER_FACTOR = 0.1
 TIGER_MAX_HISTORY = 20
 TIGER_USER_BUCKET_SIZE = 2000
 TIGER_BATCH_SIZE = 256
 TIGER_EVAL_BATCH_SIZE = 64
-TIGER_LEARNING_RATE = 1e-3
+TIGER_LEARNING_RATE = 3e-3
 TIGER_WEIGHT_DECAY = 0.01
 TIGER_WARMUP_RATIO = 0.05
 TIGER_MAX_GRAD_NORM = 1.0
@@ -92,6 +97,7 @@ class TigerTrial:
             "num_decoder_layers": TIGER_NUM_LAYERS,
             "num_heads": TIGER_NUM_HEADS,
             "dropout": TIGER_DROPOUT,
+            "initializer_factor": TIGER_INITIALIZER_FACTOR,
             "max_history": self.max_history,
             "user_bucket_size": self.user_bucket_size,
             "batch_size": self.batch_size,
@@ -251,6 +257,7 @@ class TigerTrial:
             num_decoder_layers=TIGER_NUM_LAYERS,
             num_heads=TIGER_NUM_HEADS,
             dropout_rate=TIGER_DROPOUT,
+            initializer_factor=TIGER_INITIALIZER_FACTOR,
             pad_token_id=self.pad,
             eos_token_id=self.eos,
             decoder_start_token_id=self.pad,

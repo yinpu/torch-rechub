@@ -21,7 +21,7 @@ sidebar: {"label": "生成式模型"}
 | 模型类 | 所属技术路线 | 核心输入数据 | 前向输出形态 | 配套训练组件与深入文档 |
 | :--- | :--- | :--- | :--- | :--- |
 | `HSTUModel` | 层次化顺序转导自回归 | 物品 ID 序列 `seq_tokens` + 秒级相对时间差 `time_diffs` | `(B, L, vocab_size)` 词表得分 | `SeqTrainer` · [HSTU 复现说明](/zh/blog/hstu_reproduction) |
-| `HLLMModel` | 预提取 LLM 文本表征 + 因果 Transformer | 物品 ID 序列 + 冻结的预计算物品文本向量矩阵 | `(B, L, vocab_size)` 温度余弦 Logits | `SeqTrainer` · [HLLM 复现说明](/zh/blog/hllm_reproduction) |
+| `HLLMModel` | 预提取 LLM 文本表征（冻结或微调）或端到端层次化双 LLM（`from_backbones`） | 物品 ID 序列 + 预计算向量矩阵（缓存模式），或物品文本 Token + 交互历史（层次模式） | `(B, L, vocab_size)` 温度余弦 Logits 或采样 NCE 损失 | `SeqTrainer` / `HLLMTrainer` · [HLLM 复现说明](/zh/blog/hllm_reproduction) |
 | `RQVAEModel` | 多级残差向量量化（码本学习） | 预提取的物品文本/多模态稠密表征 `(N_items, D_in)` | 重建向量、量化损失与离散语义 ID 映射字典 | `RQVAETrainer` · [TIGER 复现说明](/zh/blog/tiger_reproduction) |
 | `TIGERModel` | 基于语义 ID 的自回归生成检索 | 映射为语义 ID Token 的历史交互序列 | 受限 Beam Search 解码出的 Top-K 语义 ID | HuggingFace/PyTorch 循环 · [TIGER 复现说明](/zh/blog/tiger_reproduction) |
 
@@ -76,7 +76,10 @@ logits = model(seq_tokens, time_diffs)     # 输出形状: [4, 50, 5000]
 
 ## 2. HLLMModel [#_2-hllmmodel]
 
-**HLLM（Hierarchical Large Language Model for Recommendation）** 利用预训练大语言模型理解物品富文本信息（如电影片名与题材、图书标题与简介）。为支持单卡高效实验，框架采用**离线提取物品文本向量 + 在线训练用户侧因果序列 Transformer** 的两阶段解耦实现：先用 LLM 提取所有物品的末位 Token 表征保存为 `.pt` 矩阵，训练时冻结物品向量表，由用户编码器聚合历史序列并计算温度缩放余弦相似度。
+**HLLM（Hierarchical Large Language Model for Recommendation）** 利用预训练大语言模型理解物品富文本信息（如电影片名与题材、图书标题与简介）。`HLLMModel` 在同一个模型类中统一支持两种训练范式：
+
+1. **离线缓存表征模式（单卡轻量基线）**：加载离线提取的物品向量矩阵 `item_embeddings`（`[vocab_size, d_item]`），配合 `SeqTrainer` 训练用户侧因果 Transformer。设置 `freeze_item_embeddings=False` 可将文本语义初始化的物品向量与用户编码器联合微调（当电影标题/题材等短文本需融合协同过滤信号时尤为关键）。
+2. **端到端层次化 LLM 模式（论文原版 HLLM）**：通过 `HLLMModel.from_backbones(item_llm, user_llm)` 传入两个独立的因果语言模型（如 TinyLlama-1.1B）。Item LLM 在物品文本末尾追加可学习的 `item_token` 提取物品表征，User LLM 通过 `inputs_embeds` 编码历史表征序列，并由 `HLLMTrainer` 完成端到端联合微调（支持 BF16 混合精度、物品重编码显存控制、CPU AdamW 卸载与 `torchrun` 多卡训练）。
 
 :::warning[词表索引与矩阵行号对齐铁律]
 `item_embeddings` 矩阵的形状必须为 `[vocab_size, d_item]`，其中第 `0` 行对应 Padding 零向量，**第 `i` 行必须严格对应序列词表中编号为 `i` 的物品文本向量**。若行号与 `seq_tokens` 的编码字典错位，张量形状虽不会报错，但模型读取到的物品语义将完全错乱。
@@ -115,7 +118,21 @@ logits = model(seq_tokens, time_diffs)  # 输出形状: [16, 50, vocab_size]
 | `n_heads` / `n_layers` | `int` | 因果 Transformer 头数 / 层数 | `8` / `4` |
 | `max_seq_len` | `int` | 最大支持序列长度 | `256` |
 | `use_rel_pos_bias` / `use_time_embedding` | `bool` | 是否启用相对位置注意力偏置 / 输入时间差 Embedding | `True` / `True` |
-| `temperature` | `float` | 归一化余弦相似度除数温度 $$\tau$$ | `0.07` |
+| `freeze_item_embeddings` | `bool` | 缓存模式下冻结 `item_embeddings`（`True`）或将其作为语义初始化的可训练 `nn.Parameter` 联合微调（`False`） | `True` |
+| `item_llm` / `user_llm` | `nn.Module` | 端到端层次化模式下的独立 Item LLM / User LLM 底座（推荐使用 `HLLMModel.from_backbones(item_llm, user_llm)`） | `None` |
+| `max_text_length` | `int` | 端到端层次化模式下物品文本的最大 Token 长度 | `256` |
+| `temperature` | `float` | 归一化余弦相似度除数温度 $$\tau$$（启用可学习温度时用于初始化 `logit_scale = log(1 / temperature)`） | `0.07` |
+
+```python
+from transformers import LlamaModel
+from torch_rechub.models.generative import HLLMModel
+from torch_rechub.trainers import HLLMTrainer
+
+# 端到端层次化 HLLM（论文原版范式）
+item_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
+user_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
+model = HLLMModel.from_backbones(item_llm, user_llm, max_text_length=256)
+```
 
 **论文**：Chen, Junyi, et al. *"HLLM: Enhancing Sequential Recommendations via Hierarchical Large Language Models for Item and User Modeling."* arXiv:2409.12740 (2024).
 

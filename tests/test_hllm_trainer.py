@@ -54,6 +54,23 @@ def test_reencoding_and_cpu_offload_match_direct_training(tmp_path):
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
 
 
+def test_train_step_matches_backward_then_step():
+    model_a = _model(23)
+    model_b = copy.deepcopy(model_a)
+    item_ids, histories, labels, negatives = _batch()
+    trainer_a = HLLMTrainer(model_a, item_ids, item_ids.ne(0), item_batch_size=2, micro_batch_size=1)
+    trainer_b = HLLMTrainer(model_b, item_ids, item_ids.ne(0), item_batch_size=2, micro_batch_size=1)
+
+    loss_a, count_a = trainer_a.train_step(histories, labels, negatives)
+    loss_b, count_b = trainer_b.backward(histories, labels, negatives)
+    trainer_b.step()
+
+    assert count_a == count_b == 5
+    assert loss_a == pytest.approx(loss_b)
+    for actual, expected in zip(model_a.parameters(), model_b.parameters()):
+        torch.testing.assert_close(actual, expected)
+
+
 def _train_steps(seed):
     model = _model(seed)
     item_ids, histories, labels, negatives = _batch()

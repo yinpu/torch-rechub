@@ -172,7 +172,25 @@ def load_item_embeddings(data_dir, model_type='tinyllama'):
     return embeddings
 
 
-def main(dataset_path, model_type, epoch, learning_rate, batch_size, weight_decay, device, save_dir, seed, max_seq_len, loss_type='nce', d_model=None, num_negatives=128, accumulation_steps=1, amp=False, learn_temperature=False, trainable_item_embeddings=False):
+def main(
+    dataset_path,
+    model_type,
+    epoch,
+    learning_rate,
+    batch_size,
+    weight_decay,
+    device,
+    save_dir,
+    seed,
+    max_seq_len,
+    loss_type='nce',
+    d_model=None,
+    num_negatives=128,
+    accumulation_steps=1,
+    amp=False,
+    learn_temperature=False,
+    trainable_item_embeddings=False
+):
     """Main training and evaluation entry point."""
     torch.manual_seed(seed)
 

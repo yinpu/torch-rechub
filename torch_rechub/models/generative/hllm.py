@@ -40,10 +40,12 @@ class HLLMTransformerBlock(nn.Module):
         # Feed-forward network
         ffn_hidden = 4 * d_model
         self.ffn = nn.Sequential(
-            nn.Linear(d_model, ffn_hidden),
+            nn.Linear(d_model,
+                      ffn_hidden),
             nn.ReLU(),
             nn.Dropout(dropout),
-            nn.Linear(ffn_hidden, d_model),
+            nn.Linear(ffn_hidden,
+                      d_model),
             nn.Dropout(dropout),
         )
 
@@ -390,6 +392,10 @@ class HLLMModel(nn.Module):
         """
         if not self.hierarchical:
             raise RuntimeError("encode_items() requires end-to-end hierarchical mode (item_llm and user_llm).")
+        if input_ids.ndim != 2 or attention_mask.shape != input_ids.shape:
+            raise ValueError("input_ids and attention_mask must be 2D tensors with matching shapes.")
+        if input_ids.size(1) > self.max_text_length:
+            raise ValueError(f"Item text length ({input_ids.size(1)}) exceeds max_text_length ({self.max_text_length}).")
         text = self.item_llm.get_input_embeddings()(input_ids)
         inputs = torch.cat((text, self.item_token.expand(text.size(0), -1, -1)), dim=1)
         mask = F.pad(attention_mask, (0, 1), value=True)
@@ -414,6 +420,8 @@ class HLLMModel(nn.Module):
         decoder = self.user_llm if self.hierarchical else self.user_model
         if decoder is None:
             raise RuntimeError("encode_users() requires a causal user_llm / user_model backbone.")
+        if item_vectors.ndim != 3 or attention_mask.shape != item_vectors.shape[:2]:
+            raise ValueError("item_vectors must have shape (B, L, D) matching attention_mask (B, L).")
         dtype = decoder.get_input_embeddings().weight.dtype
         return decoder(inputs_embeds=item_vectors.to(dtype), attention_mask=attention_mask, use_cache=False).last_hidden_state
 
@@ -422,6 +430,13 @@ class HLLMModel(nn.Module):
         """Constrain the learned score multiplier to the reference range ``[1, 100]``."""
         if self.logit_scale is not None:
             self.logit_scale.clamp_(0, math.log(100))
+
+    def _logit_scale(self):
+        """Return the active cosine-similarity scale factor."""
+        if self.logit_scale is not None:
+            self.clamp_logit_scale()
+            return self.logit_scale.exp()
+        return 1.0 / self.temperature
 
     def sampled_loss(self, states, positives, negatives):
         """Sum the cosine NCE loss over valid next-item targets with false-negative masking.
@@ -447,7 +462,7 @@ class HLLMModel(nn.Module):
         negative_logits = states @ negatives.T
         with torch.no_grad():
             false_negatives = positives @ negatives.T > self.negative_threshold
-        scale = self.logit_scale.exp() if self.logit_scale is not None else (1.0 / self.temperature)
+        scale = self._logit_scale()
         logits = torch.cat((positive_logits * scale, (negative_logits * scale).masked_fill(false_negatives, -torch.inf)), dim=1)
         return F.cross_entropy(logits, states.new_zeros(states.size(0), dtype=torch.long), reduction="sum")
 
@@ -480,7 +495,7 @@ class HLLMModel(nn.Module):
             # Cached embeddings/projection may be FP32 while a pretrained
             # User LLM uses FP16/BF16; align inputs without breaking gradients.
             item_emb = item_emb.to(dtype=self.user_model.get_input_embeddings().weight.dtype)
-            if self.training and getattr(self.user_model, 'is_gradient_checkpointing', False):
+            if self.training and getattr(self.user_model, 'is_gradient_checkpointing', False) and not item_emb.requires_grad:
                 # Reentrant checkpointing needs a gradient-carrying input even
                 # when the item cache is frozen. Preserve any projection graph.
                 item_emb.requires_grad_(True)
@@ -515,19 +530,39 @@ class HLLMModel(nn.Module):
             x = block(x, rel_pos_bias=rel_pos_bias, padding_mask=padding_mask)
         return x
 
-    def score_items(self, states, item_ids=None, paired=False):
-        """Cosine scores for all candidates, or one paired item per state (cached mode)."""
-        if self.hierarchical:
-            raise RuntimeError("score_items() is only available in cached-embedding mode.")
-        states = F.normalize(states.float(), dim=-1, eps=1e-8)
-        items = self.get_item_embeddings(item_ids)
-        if self.logit_scale is not None:
-            self.clamp_logit_scale()
-            scale = self.logit_scale.exp()
-        else:
-            scale = 1.0 / self.temperature
-        logits = (states * items).sum(dim=-1) if paired else torch.matmul(states, items.t())
+    def score_items(self, states, item_ids=None, paired=False, item_vectors=None):
+        """Compute temperature-scaled cosine similarity scores against candidate items.
 
+        Works in both cached-embedding mode (looking up ``self.item_embeddings``)
+        and end-to-end hierarchical mode (when pre-encoded ``item_vectors`` are
+        supplied).
+
+        Parameters
+        ----------
+        states : torch.Tensor
+            User hidden states of shape ``(..., d_model)``.
+        item_ids : torch.Tensor, optional
+            Subset or paired indices into the item table.
+        paired : bool, default=False
+            If ``True``, score one paired item vector per state.
+        item_vectors : torch.Tensor, optional
+            Externally encoded candidate item vectors (e.g. from
+            :meth:`encode_items` or :meth:`HLLMTrainer.item_vectors`). Required
+            in hierarchical mode.
+
+        Returns
+        -------
+        torch.Tensor
+            Scaled cosine similarity scores.
+        """
+        states = F.normalize(states.float(), dim=-1, eps=1e-8)
+        if item_vectors is not None:
+            items = item_vectors if item_ids is None else item_vectors[item_ids]
+            items = F.normalize(items.float(), dim=-1, eps=1e-8)
+        else:
+            items = self.get_item_embeddings(item_ids)
+        scale = self._logit_scale()
+        logits = (states * items).sum(dim=-1) if paired else torch.matmul(states, items.t())
         return logits * scale
 
     def get_item_embeddings(self, item_ids=None):
