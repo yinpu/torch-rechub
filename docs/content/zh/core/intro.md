@@ -126,7 +126,7 @@ test_auc = trainer.evaluate(trainer.model, test_dl)
 | `torch_rechub.basic.layers` | `EmbeddingLayer`、`InputMask`、`MLP`、`LR`、`FM`、`CrossNetMix`、`ActivationUnit` 等 | 统一查表与掩码池化，以及排序、召回、多任务模型复用的基础神经网络算子 | [特征定义](/zh/core/features) · [API 参考](/zh/api/api) |
 | `torch_rechub.utils.data` | `TorchDataset`、`PredictDataset`、`DataGenerator`、`MatchDataGenerator`、`SequenceDataGenerator`、`pad_sequences`、`df_to_dict` | 内存数据集构建、训练/验证/测试划分、序列滑窗与定长填充等预处理工具 | [数据流水线](/zh/core/data) |
 | `torch_rechub.data` | `ParquetIterableDataset`、`pa_array_to_tensor` | 基于 PyArrow 的多进程文件分片流式读取与列式张量转换 | [数据流水线](/zh/core/data) |
-| `torch_rechub.trainers` | `CTRTrainer`、`MatchTrainer`、`MTLTrainer`、`SeqTrainer` | 四大推荐范式的训练循环、早停持久化、单塔推理、结构图绘制与 ONNX 导出 | [训练与评估](/zh/core/evaluation) |
+| `torch_rechub.trainers` | `CTRTrainer`、`MatchTrainer`、`MTLTrainer`、`SeqTrainer`、`HLLMTrainer` | 四大推荐范式的高层训练循环（早停持久化、单塔推理、结构图绘制与 ONNX 导出），以及面向端到端双 LLM `HLLMModel` 的步进训练引擎 `HLLMTrainer` | [训练与评估](/zh/core/evaluation) |
 | `torch_rechub.basic.loss_func` | `RegularizationLoss`、`BPRLoss`、`HingeLoss`、`NCELoss`、`InBatchNCELoss` | Embedding/Dense 分离式 L1/L2 正则化、成对排序损失与对比学习损失 | [训练与评估](/zh/core/evaluation) |
 | `torch_rechub.basic.metric` | `auc_score`、`gauc_score`、`log_loss`、`topk_metrics`、`diversity_score`、`coverage_score`、`novelty_score` | 逐样本校准度、用户分组排序、Top-K 召回准确性及多样性/覆盖率/新颖度评估 | [训练与评估](/zh/core/evaluation) |
 | `torch_rechub.basic.callback` & `tracking` | `EarlyStopper`、`WandbLogger`、`SwanLabLogger`、`TensorBoardXLogger` | 验证指标早停快照管理与多后端实验曲线记录 | [回调函数](/zh/tools/callbacks) · [实验追踪](/zh/tools/tracking) |

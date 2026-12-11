@@ -25,6 +25,30 @@ All runs use seed 2022, the 20 most recent interactions and in-batch negatives. 
 
 STAMP uses `emb_std=0.1` in this benchmark. With the example's 0.002 initialization, weight decay and in-batch training drove every movie's score to zero.
 
+## MovieLens-1M (Sequential and Generative)
+
+This suite compares `SASRec`, `HSTU`, cached-mode `HLLM`, `TIGER`, and end-to-end `HLLM-1B` on the same chronological leave-one-out MovieLens-1M split (1,000,209 interactions, 6,040 users, 3,706 movies; stable sort preserves original file order within equal timestamps). Training keeps one recent sequence per user (up to 201 interactions prior to validation, yielding 647,619 next-item targets across a 200-step window). Evaluation excludes all seen movies prior to the target while retaining the held-out target itself.
+
+- **SASRec / HSTU / HLLM (cached mode)**: 32-dim, 2 layers, 2 heads, dropout 0.2, 200-item history, temperature-scaled (`0.1`) full-catalog cross-entropy, `AdamW(lr=1e-3, weight_decay=1e-5)`, batch size 64, 10 epochs across seeds `2022 / 2023 / 2024` (mean reported below; Tesla T4). `HLLM` initializes item vectors from aligned 384-dim MiniLM embeddings and fine-tunes them (`freeze_item_embeddings=False`) through a 32-dim projection.
+- **TIGER**: Paper-aligned T5 (`d_model=128`, `d_kv=64`, `d_ff=1024`, 4+4 layers, 6 heads, dropout 0.1, `initializer_factor=0.1`) over RQ-VAE semantic IDs built from the same MiniLM embeddings, with 2,000 hashed user tokens and 20-item right-padded histories, covering all 647,619 training targets per epoch with `AdamW(lr=3e-3, weight_decay=0.01)` and 5% warmup cosine schedule for 10 epochs (seeds `2022 / 2023 / 2024`, 20-beam trie-constrained search). Individual seed test Hit@10 / NDCG@10: `0.240728 / 0.138353` (2022), `0.237748 / 0.134287` (2023), `0.232450 / 0.128326` (2024).
+- **HLLM-1B**: End-to-end dual `TinyLlama-1.1B-intermediate-step-1431k-3T` fine-tuning via `HLLMModel.from_backbones` and `HLLMTrainer` for 5 epochs (128 sequences and 512 sampled negatives per step, `lr=1e-4`, seed `2022`).
+
+| Model | Setting | GAUC | Recall@5 / Hit@5 | Recall@10 / Hit@10 | NDCG@5 | NDCG@10 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HLLM-1B | End-to-end dual TinyLlama-1.1B, 5 ep (seed 2022) | 0.931206 | 0.177483 | 0.261921 | 0.117850 | 0.145131 |
+| HSTU | 32-dim / 2 layers, 10 ep (3-seed mean) | 0.927525 | 0.175773 | 0.256291 | 0.117937 | 0.143949 |
+| HLLM | 32-dim / 2 layers, trainable semantic init, 10 ep (3-seed mean) | 0.927540 | 0.164073 | 0.242329 | 0.110496 | 0.135710 |
+| SASRec | 32-dim / 2 layers, 10 ep (3-seed mean) | 0.924747 | 0.163135 | 0.239680 | 0.110517 | 0.135133 |
+| TIGER | Paper T5 (128-dim / 4+4 layers, `init=0.1`), 10 ep (3-seed mean) | — | 0.162141 | 0.236976 | 0.109576 | 0.133655 |
+
+Shared input SHA-256 fingerprints for exact reproduction:
+- `ratings.dat`: `506d64ca44484487c11dc2d9a28de5c54948213e6b96285e298afe28d6ea4e0f`
+- `interactions.csv`: `ad7ee139ebd04eb795e3f1bbb69e9b4ac3f1ede24ad56eb5b4c62efe2251c550`
+- `movie_id_map.json`: `493e7d65bd45f57e69ac34af1b6be4338e8ab4fda8855adcbc7d1b0ebfc1bd7b`
+- `item_embeddings.pt`: `0999a2f2690f41685e9f532bfa9e9c6b0eebde75ed18262baf8249979ffee93d`
+- `semantic_ids.json`: `5a1a0ba6666d4953283d81b9483e3141c53735ac000883daa2dbe6ffccae1f55`
+- `movies.dat`: `0140fc2356357c1a851d0f52e893a1e4d3696df632c4141cea8d5bc3d621f0b9`
+
 ## Avazu_x1
 
 All three models use the published Avazu_x1 splits and train for two epochs. Validation click AUC selects the checkpoint. Both metrics use predictions from that checkpoint, evaluated on the CPU across all 8,085,794 test impressions. Higher ROC AUC indicates better ordering of positives relative to negatives. Lower LogLoss indicates better agreement between predicted probabilities and observed labels. [FuxiCTR metric implementation](https://github.com/reczoo/FuxiCTR/blob/main/fuxictr/metrics.py)
@@ -73,6 +97,7 @@ Both models trained for two epochs. About 10% of search IDs from the training fi
 | Dataset | Training examples | Validation examples | Test examples | Training batch size |
 | --- | ---: | ---: | ---: | ---: |
 | MovieLens-1M | 982,089 | 6,040 | 6,040 | 512 |
+| MovieLens-1M (sequence) | 647,619 (6,040 sequences) | 6,040 | 6,040 | 64 / 256 / 128 |
 | Avazu_x1 | 28,300,276 | 4,042,897 | 8,085,794 | 8,192 |
 | Criteo | 32,088,431 | 4,584,061 | 9,168,125 | 16,384 |
 | Census-Income | 199,523 | 49,881 | 49,881 | 1,024 |

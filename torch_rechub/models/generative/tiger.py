@@ -8,8 +8,8 @@ from transformers.models.t5.modeling_t5 import T5ForConditionalGeneration
 class TIGERModel(T5ForConditionalGeneration):
     """TIGER: Transformer Index for Generative Recommenders.
 
-    Extends ``T5ForConditionalGeneration`` with an offline semantic-ID
-    vocabulary builder and temperature-scaled sequence cross-entropy loss.
+    Extends `T5ForConditionalGeneration` with an offline semantic-ID vocabulary
+    builder and temperature-scaled sequence cross-entropy loss.
 
     Reference
     ---------
@@ -37,7 +37,7 @@ class TIGERModel(T5ForConditionalGeneration):
         self.temperature = 1.0
 
     def set_hyper(self, temperature):
-        """Set the logit temperature applied in :meth:`ranking_loss`.
+        """Set the logit temperature applied in `ranking_loss`.
 
         Parameters
         ----------
@@ -74,14 +74,14 @@ class TIGERModel(T5ForConditionalGeneration):
         Parameters
         ----------
         lm_logits : torch.Tensor
-            Decoder vocabulary logits of shape ``(B, T, V)``.
+            Decoder vocabulary logits of shape `(B, T, V)`.
         labels : torch.Tensor or None
-            Target token IDs of shape ``(B, T)`` with ``-100`` ignored.
+            Target token IDs of shape `(B, T)` with `-100` ignored.
 
         Returns
         -------
         torch.Tensor or None
-            Scalar loss tensor when ``labels`` is provided, otherwise ``None``.
+            Scalar loss tensor when `labels` is provided, otherwise `None`.
         """
         loss = None
         if labels is not None:

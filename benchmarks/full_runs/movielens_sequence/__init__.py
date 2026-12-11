@@ -3,6 +3,7 @@
 import hashlib
 import json
 import time
+from pathlib import Path
 from statistics import mean
 
 import torch
@@ -191,8 +192,16 @@ def _read_item_artifacts(directory, dataset, models):
     return item_embeddings, semantic_ids, fingerprints
 
 
+def add_cli_arguments(parser):
+    """Register MovieLens sequence-specific CLI options on `benchmarks.full`."""
+    parser.add_argument("--item-artifacts", type=Path, help="MovieLens sequence item vectors, semantic IDs, and their movie ID map.")
+    parser.add_argument("--movies", type=Path, help="MovieLens-1M movies.dat for HLLM-1B.")
+    parser.add_argument("--checkpoint", type=Path, help="Local TinyLlama checkpoint for HLLM-1B.")
+    parser.add_argument("--offload-optimizer", action="store_true", help="Use FP32 CPU AdamW for HLLM-1B.")
+
+
 def resolve_cli_options(models, config, args, epochs):
-    """Validate and assemble ``movielens_sequence`` CLI options for ``benchmarks.full``."""
+    """Validate and assemble `movielens_sequence` CLI options for `benchmarks.full`."""
     options = {} if args.item_artifacts is None else {"item_artifacts": args.item_artifacts.resolve()}
     report_epochs = epochs
     output_name = "movielens_sequence"
@@ -202,7 +211,7 @@ def resolve_cli_options(models, config, args, epochs):
         if args.movies is None:
             raise ValueError("HLLM-1B requires --movies pointing to movies.dat.")
         try:
-            from benchmarks.full_runs.movielens_hllm_1b import HLLM1BConfig
+            from benchmarks.full_runs.movielens_sequence.hllm_1b import HLLM1BConfig
         except ModuleNotFoundError as exc:
             if exc.name != "transformers":
                 raise
@@ -280,7 +289,7 @@ def run(data, output, models, device, epochs=None, item_artifacts=None, hllm_1b=
     if item_embeddings is not None or semantic_ids is not None:
         protocol["item_artifacts"] = fingerprints
     if semantic_ids is not None:
-        from benchmarks.full_runs.movielens_tiger import TigerTrial
+        from benchmarks.full_runs.movielens_sequence.tiger import TigerTrial
 
         tiger = TigerTrial(dataset, semantic_ids, output / "TIGER")
         protocol["tiger"] = tiger.protocol
@@ -296,7 +305,7 @@ def run(data, output, models, device, epochs=None, item_artifacts=None, hllm_1b=
             if name == "TIGER":
                 trial = tiger.run(training, directory, epochs, seed, mixed_precision)
             elif name == "HLLM-1B":
-                from benchmarks.full_runs.movielens_hllm_1b import run_trial
+                from benchmarks.full_runs.movielens_sequence.hllm_1b import run_trial
 
                 trial = run_trial(dataset, training, directory, hllm_1b, protocol["split_sha256"], mixed_precision)
             else:

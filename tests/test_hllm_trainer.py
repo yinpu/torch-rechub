@@ -100,3 +100,15 @@ def test_distributed_update_matches_single_process_with_uneven_and_empty_shards(
     for rank in range(2):
         actual = torch.load(tmp_path / f"rank-{rank}.pt", map_location="cpu", weights_only=True)
         torch.testing.assert_close(actual, expected, rtol=2e-4, atol=3e-6)
+
+
+def test_hllm_trainer_context_manager_cleans_up_offload_file(tmp_path):
+    model = _model(31)
+    item_ids, histories, labels, negatives = _batch()
+    expected_state = tmp_path / "exp_avg_sq.rank0"
+
+    with HLLMTrainer(model, item_ids, item_ids.ne(0), item_batch_size=2, micro_batch_size=1, offload_directory=tmp_path) as trainer:
+        assert expected_state.exists()
+        trainer.train_step(histories, labels, negatives)
+
+    assert not expected_state.exists()

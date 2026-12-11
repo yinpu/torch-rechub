@@ -1,6 +1,6 @@
 ---
 title: "Benchmarks"
-description: "Evaluation protocols, results, and reproduction commands for Torch-RecHub on five full public datasets"
+description: "Evaluation protocols, results, and reproduction commands for Torch-RecHub on full public datasets"
 sidebar: {"label": "Benchmark"}
 ---
 
@@ -85,6 +85,23 @@ Torch-RecHub provides a configurable benchmark suite (`benchmarks/`) for checkin
 | **SharedBottom** | **0.698530** | **0.795083** |
 | **AITM** | 0.692870 | 0.770054 |
 
+### 6. MovieLens-1M (sequential and generative recommendation) [#_6-movielens-1m-sequential-and-generative-recommendation]
+
+**Protocol.** Use the same chronological leave-one-out split on MovieLens-1M (`1,000,209` interactions, `6,040` users, `3,706` movies; stable sort preserves file order within equal timestamps). Following the per-user recent sequence protocol (keep up to 201 interactions before validation, yielding `647,619` valid next-item targets across a 200-step window), `SASRec`, `HSTU`, and cached-mode `HLLM` share identical batch order, width (`32`, 2 layers, 2 heads, dropout `0.2`), temperature-scaled (`0.1`) full-catalog cross-entropy, and `AdamW(lr=1e-3, weight_decay=1e-5)` for 10 epochs across seeds `2022 / 2023 / 2024` (controlled comparison loop in `benchmarks/full_runs/movielens_sequence/`). `TIGER` uses paper-aligned T5 (`d_model=128`, `d_kv=64`, `d_ff=1024`, 4+4 layers, 6 heads, `initializer_factor=0.1`) with 2,000 hashed user tokens, 20-item right-padded semantic-ID histories, all `647,619` training targets per epoch, `AdamW(lr=3e-3, weight_decay=0.01)` with 5% warmup cosine schedule for 10 epochs, and 20-beam trie-constrained decoding. `HLLM-1B` fine-tunes dual `TinyLlama-1.1B-intermediate-step-1431k-3T` towers end to end via `HLLMModel.from_backbones` and `HLLMTrainer` for 5 epochs (128 sequences and 512 sampled negatives per step, `lr=1e-4`, seed `2022`).
+
+| Model | Configuration summary | GAUC ↑ | Recall@5 / Hit@5 ↑ | Recall@10 / Hit@10 ↑ | NDCG@5 ↑ | NDCG@10 ↑ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **HLLM-1B** | End-to-end dual TinyLlama-1.1B, 5 epochs (seed 2022) | **0.931206** | **0.177483** | **0.261921** | 0.117850 | **0.145131** |
+| **HSTU** | 32-dim / 2 layers, 10 epochs (3-seed mean) | 0.927525 | 0.175773 | 0.256291 | **0.117937** | 0.143949 |
+| **HLLM** | 32-dim / 2 layers, trainable semantic init, 10 epochs (3-seed mean) | 0.927540 | 0.164073 | 0.242329 | 0.110496 | 0.135710 |
+| **SASRec** | 32-dim / 2 layers, 10 epochs (3-seed mean) | 0.924747 | 0.163135 | 0.239680 | 0.110517 | 0.135133 |
+| **TIGER** | Paper T5 (128-dim / 4+4 layers, `init=0.1`), 10 epochs (3-seed mean) | — | 0.162141 | 0.236976 | 0.109576 | 0.133655 |
+
+:::info[Sequential and generative benchmark notes]
+- `SASRec`, `HSTU`, `HLLM`, and `TIGER` were evaluated on a Tesla T4 GPU with BF16/FP16 autocast; `HLLM-1B` was evaluated on the exact same split (`interactions.csv`). `TIGER` outputs constrained top-K beams rather than full-catalog scores, so `GAUC` is not applicable.
+- For ablation and alignment diagnostics (why semantic-initialized `HLLM` needs `freeze_item_embeddings=False` on short movie metadata, and why `TIGER` needs `T5Config(initializer_factor=0.1)` under `AdamW`), see [Reproducing HLLM](/blog/hllm_reproduction) and [Reproducing TIGER](/blog/tiger_reproduction).
+:::
+
 ---
 
 ## Reproduce full runs and evaluate custom datasets
@@ -120,6 +137,21 @@ uv run python -m benchmarks.full census \
     --models MMOE PLE \
     --epochs 10 \
     --output benchmark_results/census_10
+
+# Reproduce MovieLens-1M sequential and generative models (SASRec / HSTU / HLLM / TIGER)
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --data /path/to/ml-1m/ratings.dat \
+    --models SASRec HSTU HLLM TIGER \
+    --item-artifacts /path/to/movie-artifacts \
+    --device cuda:0
+
+# Fine-tune end-to-end HLLM-1B (single GPU with CPU AdamW offload, or multi-GPU via torchrun)
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --models HLLM-1B \
+    --data /path/to/interactions.csv \
+    --movies /path/to/ml-1m/movies.dat \
+    --output outputs/ml1m_hllm_1b \
+    --device cuda:0 --offload-optimizer
 ```
 
 The output directory contains `suite.md`, a Markdown summary, and `suite.yaml`, a structured record of the software and hardware environment, Git revision, and raw scores.
@@ -129,6 +161,7 @@ The output directory contains `suite.md`, a Markdown summary, and `suite.yaml`, 
 | Suite name | Expected input and download | Available models |
 | :--- | :--- | :--- |
 | `movielens` | Use an existing `ml-1m.csv` directly. For raw [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) data, put the three `.dat` files in `examples/matching/data/ml-1m/`. From the repository root run `cd examples/matching`, then `python data/ml-1m/preprocess_ml.py`. The CSV is written next to the input files. | `YoutubeDNN`, `MIND`, `ComirecDR`, `ComirecSA`, `DSSM`, `GRU4Rec`, `NARM`, `STAMP`, `SASRec`, `SINE` |
+| `movielens_sequence` | Raw [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) `ratings.dat` or a previously generated `interactions.csv`. `HLLM` and `TIGER` additionally take `--item-artifacts` (`movie_id_map.json`, `item_embeddings.pt`, `semantic_ids.json`); `HLLM-1B` takes `--movies movies.dat` and requires `--extra generative`. | `SASRec`, `HSTU`, `HLLM`, `TIGER`, `HLLM-1B` |
 | `criteo` | `criteo.csv` extracted and merged from the [seven-part Criteo archive](https://aistudio.baidu.com/dataset/detail/389642) | `WideDeep`, `DeepFM`, `DCN` |
 | `avazu` | The original [Avazu_x1.zip](https://zenodo.org/records/5700987) containing `train.csv`, `valid.csv`, and `test.csv` | `WideDeep`, `DeepFM`, `DCN` |
 | `amazon` | A complete CSV with `user_id`, `item_id`, `cate_id`, and `time` ([Amazon Electronics](https://aistudio.baidu.com/dataset/detail/355993)) | `DIN` |

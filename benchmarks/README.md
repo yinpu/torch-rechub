@@ -35,7 +35,7 @@ WideDeep、DeepFM 和 DCN 使用同一训练、验证与测试切分，均训练
 
 ## MovieLens-1M 序列与生成式推荐
 
-在同一份留一法时间切分上对比 `SASRec`、`HSTU`、`HLLM`、`TIGER` 与端到端 `HLLM-1B`。完整配置、低分根因诊断与复现哈希见[评测与对齐诊断报告](./MOVIELENS_SEQUENCE_RESULTS.md)。
+在同一份留一法时间切分上对比 `SASRec`、`HSTU`、`HLLM`、`TIGER` 与端到端 `HLLM-1B`。完整结果与校验哈希见[全量结果表](./FULL_RESULTS.md#movielens-1m-sequential-and-generative)与[中文 Benchmark 文档](../docs/content/zh/tools/benchmark.mdx#_6-movielens-1m-序列与生成式推荐)；`HLLM` / `TIGER` 的消融与对齐诊断见 [HLLM 复现说明](../docs/content/zh/blog/hllm_reproduction.mdx) 与 [TIGER 复现说明](../docs/content/zh/blog/tiger_reproduction.mdx)。
 
 | 模型 | 训练口径 | GAUC | Recall@5 / Hit@5 | Recall@10 / Hit@10 | NDCG@5 | NDCG@10 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -72,7 +72,7 @@ python -m benchmarks.full movielens_sequence --models HLLM-1B \
   --output outputs/ml1m_hllm_1b --device cuda:0 --offload-optimizer
 ```
 
-Item LLM 和 User LLM 都从 TinyLlama-1.1B 3T 初始化并联合微调。默认用种子 2022，参考官方 Books-512 设置训练 5 轮，每步 128 条用户序列和 512 个采样负例。数据切分、200 条历史窗口、全库过滤和验证选权重沿用上面的 MovieLens benchmark。训练进度和权重放在 `HLLM-1B/2022/`，测试结果写入输出目录的 `suite.yaml` 和 `suite.md`。需要调整微批大小等训练参数时，可用 `python -m benchmarks.full_runs.movielens_hllm_1b --help` 查看独立入口。 [官方 Books-512 脚本](https://github.com/bytedance/HLLM/blob/864f17221c04a2d3082d9a072df00616bc7e6dab/reproduce/HLLM-Books-neg512.sh)
+Item LLM 和 User LLM 都从 TinyLlama-1.1B 3T 初始化并联合微调。默认用种子 2022，参考官方 Books-512 设置训练 5 轮，每步 128 条用户序列和 512 个采样负例。数据切分、200 条历史窗口、全库过滤和验证选权重沿用上面的 MovieLens benchmark。训练进度和权重放在 `HLLM-1B/2022/`，测试结果写入输出目录的 `suite.yaml` 和 `suite.md`。需要调整微批大小等训练参数时，可用 `python -m benchmarks.full_runs.movielens_sequence.hllm_1b --help` 查看独立入口。 [官方 Books-512 脚本](https://github.com/bytedance/HLLM/blob/864f17221c04a2d3082d9a072df00616bc7e6dab/reproduce/HLLM-Books-neg512.sh)
 
 `--offload-optimizer` 在 GPU 上以 BF16 做前向和反传，将 FP32 AdamW 移到 CPU，并在输出目录用临时文件存放二阶动量。该模式需要支持 BF16 的 CUDA 卡，每个进程训练时约需 15 GiB 主存保存 FP32 主权重和一阶动量，另需约 8 GiB 临时磁盘空间。显存充足的单卡可省略该参数，让 AdamW 在 GPU 上更新。
 

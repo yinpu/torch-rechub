@@ -17,14 +17,16 @@ def _make_adamw(parameters, learning_rate, weight_decay):
 class _CPUAdamW:
     """Run PyTorch AdamW on FP32 CPU master weights with a file-backed second moment."""
 
-    def __init__(self, parameters, directory, learning_rate, weight_decay):
+    def __init__(self, parameters, directory, learning_rate, weight_decay, rank=0):
         self.parameters = parameters
         self.masters = [parameter.detach().to("cpu", dtype=torch.float32, copy=True).requires_grad_() for parameter in parameters]
         self.optimizer = _make_adamw(self.masters, learning_rate, weight_decay)
         count = sum(parameter.numel() for parameter in self.masters)
-        state_path = Path(directory) / "exp_avg_sq"
-        state_path.touch(exist_ok=False)
-        second_moment = torch.from_file(str(state_path), shared=True, size=count, dtype=torch.float32)
+        directory = Path(directory)
+        directory.mkdir(parents=True, exist_ok=True)
+        self.state_path = directory / f"exp_avg_sq.rank{rank}"
+        self.state_path.touch(exist_ok=False)
+        second_moment = torch.from_file(str(self.state_path), shared=True, size=count, dtype=torch.float32)
         offset = 0
         for master in self.masters:
             end = offset + master.numel()
@@ -34,6 +36,15 @@ class _CPUAdamW:
                 "exp_avg_sq": second_moment[offset:end].view_as(master),
             }
             offset = end
+
+    def close(self):
+        """Release mapped optimizer state and remove the temporary backing file."""
+        if self.optimizer is not None:
+            self.optimizer.state.clear()
+            self.optimizer = None
+        if self.state_path is not None:
+            self.state_path.unlink(missing_ok=True)
+            self.state_path = None
 
     @torch.no_grad()
     def step(self):
@@ -53,22 +64,30 @@ class _CPUAdamW:
 
 
 class HLLMTrainer:
-    """Trainer for end-to-end hierarchical :class:`~torch_rechub.models.generative.HLLMModel`.
+    """Step-level training engine for end-to-end hierarchical `HLLMModel`.
+
+    Unlike high-level epoch trainers (`SeqTrainer`, `CTRTrainer`, `MatchTrainer`,
+    `MTLTrainer`), `HLLMTrainer` focuses on bounded-memory gradient accumulation
+    and optimization for dual-LLM fine-tuning. It exposes `backward`, `step`,
+    `train_step`, and `item_vectors` so callers can control custom learning-rate
+    schedules, checkpointing, and full-catalog evaluation loops.
 
     Applies one optimizer update per global batch of next-item targets while
     bounding activation memory by micro-batching user sequences and re-encoding
-    unique items in deterministic chunks during backward pass.
+    unique items in deterministic chunks during backward pass. Supports context
+    manager usage (`with HLLMTrainer(...) as trainer:`) to release file-backed
+    CPU offload state automatically.
 
     Parameters
     ----------
     model : HLLMModel
-        End-to-end hierarchical ``HLLMModel`` initialized with ``item_llm`` and
-        ``user_llm``.
+        End-to-end hierarchical `HLLMModel` initialized with `item_llm` and
+        `user_llm`.
     item_input_ids : torch.Tensor
-        Left-padded item token table of shape ``(vocab_size, max_len)`` with row
-        ``0`` reserved for padding.
+        Left-padded item token table of shape `(vocab_size, max_len)` with row
+        `0` reserved for padding.
     item_attention_mask : torch.Tensor
-        Boolean mask matching ``item_input_ids``. Every real item (row ``>= 1``)
+        Boolean mask matching `item_input_ids`. Every real item (row `>= 1`)
         must contain at least one valid token.
     item_batch_size : int, default=64
         Number of unique items encoded per chunk.
@@ -84,7 +103,7 @@ class HLLMTrainer:
         If provided, clip global gradient norm before each optimizer step.
     offload_directory : str or Path, optional
         If provided, keep FP32 master weights and first moments on CPU and map
-        AdamW second moments to a file inside this directory.
+        AdamW second moments to a rank-scoped file inside this directory.
     """
 
     def __init__(
@@ -131,8 +150,21 @@ class HLLMTrainer:
         if offload_directory is None:
             self.optimizer = _make_adamw(self.parameters, learning_rate, weight_decay)
         else:
-            self._offload = _CPUAdamW(self.parameters, offload_directory, learning_rate, weight_decay)
+            self._offload = _CPUAdamW(self.parameters, offload_directory, learning_rate, weight_decay, rank=self.rank)
             self.optimizer = self._offload.optimizer
+
+    def close(self):
+        """Release any file-backed CPU offload state."""
+        if self._offload is not None:
+            self._offload.close()
+            self._offload = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+        return False
 
     def _item_batches(self, item_ids):
         ids = item_ids.cpu()
@@ -163,8 +195,8 @@ class HLLMTrainer:
         Returns
         -------
         torch.Tensor
-            Dense table of shape ``(vocab_size, d_model)`` containing encoded
-            item vectors at ``item_ids`` and zeros elsewhere.
+            Dense table of shape `(vocab_size, d_model)` containing encoded item
+            vectors at `item_ids` and zeros elsewhere.
         """
         return self._item_vectors(self._item_batches(item_ids))
 
@@ -194,19 +226,27 @@ class HLLMTrainer:
     def backward(self, histories, labels, negatives):
         """Populate gradients for one global step and return the summed loss and target count.
 
+        Notes
+        -----
+        In distributed (`torchrun`) runs, every rank must pass the **identical
+        global batch** (`histories`, `labels`, and `negatives`). This method
+        shards `histories` and `labels` internally by `rank::world_size` and
+        all-reduces gradients across ranks, so do not pre-shard batches with
+        `DistributedSampler`.
+
         Parameters
         ----------
         histories : torch.Tensor
-            Left-padded item ID histories of shape ``(B, L)``.
+            Left-padded item ID histories of shape `(B, L)`.
         labels : torch.Tensor
-            Shifted next-item target IDs of shape ``(B, L)`` with ``0`` for PAD.
+            Shifted next-item target IDs of shape `(B, L)` with `0` for PAD.
         negatives : torch.Tensor
-            Shared negative item IDs of shape ``(M,)``.
+            Shared negative item IDs of shape `(M,)`.
 
         Returns
         -------
         tuple[float, int]
-            ``(summed_loss, target_count)`` across the global batch.
+            `(summed_loss, target_count)` across the global batch.
         """
         target_count = labels.count_nonzero().item()
         if not target_count:
@@ -229,7 +269,7 @@ class HLLMTrainer:
         return loss.item(), target_count
 
     def step(self):
-        """Apply one optimizer update and clear gradients."""
+        """Apply one optimizer update, clamp `logit_scale`, and clear gradients."""
         if self.max_grad_norm is not None:
             torch.nn.utils.clip_grad_norm_(self.parameters, self.max_grad_norm)
         if self._offload is not None:
@@ -237,23 +277,26 @@ class HLLMTrainer:
         else:
             self.optimizer.step()
             self.optimizer.zero_grad(set_to_none=True)
+        self.model.clamp_logit_scale()
 
     def train_step(self, histories, labels, negatives):
         """Run one full global backward pass and optimizer step.
 
+        See `backward` for the distributed global-batch contract.
+
         Parameters
         ----------
         histories : torch.Tensor
-            Left-padded item ID histories of shape ``(B, L)``.
+            Left-padded item ID histories of shape `(B, L)`.
         labels : torch.Tensor
-            Shifted next-item target IDs of shape ``(B, L)`` with ``0`` for PAD.
+            Shifted next-item target IDs of shape `(B, L)` with `0` for PAD.
         negatives : torch.Tensor
-            Shared negative item IDs of shape ``(M,)``.
+            Shared negative item IDs of shape `(M,)`.
 
         Returns
         -------
         tuple[float, int]
-            ``(summed_loss, target_count)`` across the global batch.
+            `(summed_loss, target_count)` across the global batch.
         """
         loss, target_count = self.backward(histories, labels, negatives)
         self.step()

@@ -224,7 +224,7 @@ def run_trial(data, training, directory, config, split_sha256, mixed_precision):
     }
     optimizer_workspace = tempfile.TemporaryDirectory(prefix="optimizer-", dir=directory) if config.offload_optimizer else nullcontext()
     with optimizer_workspace as scratch:
-        trainer = HLLMTrainer(
+        with HLLMTrainer(
             model,
             item_input_ids,
             item_attention_mask,
@@ -233,10 +233,9 @@ def run_trial(data, training, directory, config, split_sha256, mixed_precision):
             mixed_precision=mixed_precision,
             learning_rate=LEARNING_RATE,
             weight_decay=WEIGHT_DECAY,
-            offload_directory=Path(scratch) if scratch is not None else None
-        )
-        metrics = _train(config, trainer, data, training, protocol, directory)
-        del trainer  # Release mapped optimizer state before removing its workspace.
+            offload_directory=Path(scratch) if scratch is not None else None,
+        ) as trainer:
+            metrics = _train(config, trainer, data, training, protocol, directory)
     if metrics is None:
         return None
     return {"seed": config.seed, "parameters": sum(p.numel() for p in model.parameters()), "best_epoch": protocol["best_epoch"], "history": protocol["epochs"], "test": metrics}

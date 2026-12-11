@@ -3,6 +3,7 @@
 import argparse
 import importlib
 import math
+import sys
 from pathlib import Path
 
 import yaml
@@ -22,7 +23,35 @@ SUPPORTED_MODELS = {
 # yapf: enable
 
 
-def main():
+def _peek_dataset(argv):
+    """Find the positional dataset name before parsing dataset-specific options."""
+    value_flags = {"--config", "--data", "--epochs", "--device", "--output"}
+    skip_next = False
+    for token in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in value_flags:
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        if token in SUPPORTED_MODELS:
+            return token
+    return None
+
+
+def _load_experiment(dataset, parser):
+    try:
+        return importlib.import_module(f"benchmarks.full_runs.{dataset}")
+    except ModuleNotFoundError as exc:
+        if exc.name == "pyarrow":
+            parser.error(f"{dataset} requires PyArrow. Install it with uv sync --extra benchmark --extra bigdata.")
+        raise
+
+
+def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("dataset", choices=SUPPORTED_MODELS)
     parser.add_argument("--config", type=Path, default=CONFIG, help="YAML file with data paths and model lists.")
@@ -31,13 +60,19 @@ def main():
     parser.add_argument("--epochs", type=int, help="Train for this many epochs and restore the best validation checkpoint.")
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--output", type=Path, help="Directory for this comparison and its checkpoints.")
-    parser.add_argument("--item-artifacts", type=Path, help="MovieLens sequence item vectors, semantic IDs, and their movie ID map.")
-    parser.add_argument("--movies", type=Path, help="MovieLens-1M movies.dat for HLLM-1B.")
-    parser.add_argument("--checkpoint", type=Path, help="Local TinyLlama checkpoint for HLLM-1B.")
-    parser.add_argument("--offload-optimizer", action="store_true", help="Use FP32 CPU AdamW for HLLM-1B.")
-    args = parser.parse_args()
-    if args.dataset != "movielens_sequence" and any(v is not None and v is not False for v in (args.item_artifacts, args.movies, args.checkpoint, args.offload_optimizer)):
-        parser.error("--item-artifacts, --movies, --checkpoint and --offload-optimizer are only supported by movielens_sequence.")
+    dataset_hint = _peek_dataset(argv)
+    experiment = None
+    if dataset_hint is not None:
+        try:
+            experiment = _load_experiment(dataset_hint, parser)
+        except SystemExit:
+            if "-h" not in argv and "--help" not in argv:
+                raise
+        if experiment is not None and hasattr(experiment, "add_cli_arguments"):
+            experiment.add_cli_arguments(parser)
+    args = parser.parse_args(argv)
+    if experiment is None:
+        experiment = _load_experiment(args.dataset, parser)
 
     with args.config.open(encoding="utf-8") as source:
         config = yaml.safe_load(source)[args.dataset]
@@ -57,13 +92,6 @@ def main():
     epochs = args.epochs if args.epochs is not None else config.get("epochs")
     if epochs is not None and (type(epochs) is not int or epochs < 1):
         parser.error("epochs must be a positive integer")
-
-    try:
-        experiment = importlib.import_module(f"benchmarks.full_runs.{args.dataset}")
-    except ModuleNotFoundError as exc:
-        if exc.name == "pyarrow":
-            parser.error(f"{args.dataset} requires PyArrow. Install it with uv sync --extra benchmark --extra bigdata.")
-        raise
 
     options, report_epochs, output_name, exist_ok, distributed_allowed = {}, epochs, args.dataset, True, False
     if hasattr(experiment, "resolve_cli_options"):

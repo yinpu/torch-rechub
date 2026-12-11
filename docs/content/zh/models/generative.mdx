@@ -10,7 +10,7 @@ sidebar: {"label": "生成式模型"}
 随着大模型与序列自回归架构在推荐领域的演进，以统一序列生成替代传统级联多模块的**生成式推荐（Generative Recommendation）**成为主流前沿方向。Torch-RecHub 在 `torch_rechub.models.generative` 中实现了两类代表性技术路线：
 
 1. **判别式大规模自回归序列模型（`HSTUModel`、`HLLMModel`）**：
-   沿用户历史交互时间轴逐位置编码上下文，在每个时间步通过点积或温度余弦相似度直接对候选物品词表打分预测下一交互物品，统一使用 `SeqTrainer` 训练。
+   沿用户历史交互时间轴逐位置编码上下文，在每个时间步通过点积或温度余弦相似度直接对候选物品词表打分预测下一交互物品。`HSTUModel` 与缓存模式 `HLLMModel` 使用 `SeqTrainer` 训练，端到端层次化 `HLLMModel`（`from_backbones`）使用 `HLLMTrainer` 联合微调。
 2. **离散语义 ID 生成式检索流水线（`RQVAEModel` + `TIGERModel`）**：
    先使用多级残差向量量化器（`RQVAEModel`）将物品内容稠密表征压缩为层次化离散语义码（Semantic ID，如 `<a_12><b_7><c_91>`），再通过编码器-解码器架构（`TIGERModel`）配合前缀树（Trie）受限束搜索直接自回归生成下一物品的语义 ID。
 
@@ -111,8 +111,8 @@ logits = model(seq_tokens, time_diffs)  # 输出形状: [16, 50, vocab_size]
 
 | 参数 | 类型 | 说明 | 默认值 |
 | :--- | :--- | :--- | :--- |
-| `item_embeddings` | `Tensor \| str` | 二维物品表征张量或 `torch.load` 可读取的 `.pt` 文件路径 | 必填 |
-| `vocab_size` | `int` | 含 `PAD=0` 的词表总行数，必须等于 `item_embeddings.shape[0]` | 必填 |
+| `item_embeddings` | `Tensor \| str` | 二维物品表征张量或 `torch.load` 可读取的 `.pt` 文件路径（缓存模式必填） | `None` |
+| `vocab_size` | `int` | 含 `PAD=0` 的词表总行数，必须等于 `item_embeddings.shape[0]`（缓存模式必填） | `None` |
 | `d_model` | `int` | 用户侧 Transformer 隐藏层维度 | `512` |
 | `project_items` | `bool` | 当 `d_model != item_embeddings.shape[1]` 时设为 `True` 启用可学习投影层 | `False` |
 | `n_heads` / `n_layers` | `int` | 因果 Transformer 头数 / 层数 | `8` / `4` |
@@ -201,9 +201,13 @@ tokenizer = TIGERModel.build_tokenizer(["<a_0>", "<a_1>", "<b_0>", "<b_1>", "<c_
 config = T5Config(
     vocab_size=len(tokenizer),
     d_model=128,
-    d_ff=512,
+    d_kv=64,
+    d_ff=1024,
     num_layers=4,
-    num_heads=4,
+    num_decoder_layers=4,
+    num_heads=6,
+    dropout_rate=0.1,
+    initializer_factor=0.1,
     pad_token_id=tokenizer.pad_token_id,
     eos_token_id=tokenizer.eos_token_id,
     decoder_start_token_id=tokenizer.pad_token_id,

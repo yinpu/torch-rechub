@@ -11,7 +11,7 @@ Torch-RecHub provides four task-specific trainers that handle training loops, ne
 - **`CTRTrainer`** trains click-through rate and single-objective ranking models such as `DeepFM`, `DCNv2`, `DIN`, and `DIEN`.
 - **`MatchTrainer`** trains two-tower, multi-interest, and session-based retrieval models such as `DSSM`, `YouTubeDNN`, `MIND`, and `SASRec`.
 - **`MTLTrainer`** trains multi-task models such as `SharedBottom`, `ESMM`, `MMOE`, `PLE`, and `AITM`.
-- **`SeqTrainer`** trains large autoregressive sequential recommenders (`HSTUModel` and `HLLMModel`).
+- **`SeqTrainer`** trains large autoregressive sequential recommenders (`HSTUModel` and cached-embedding `HLLMModel`). For end-to-end dual-LLM fine-tuning (`HLLMModel.from_backbones`), `torch_rechub.trainers` also provides the step-level **`HLLMTrainer`** engine (`backward` / `step` / `train_step` / `item_vectors`) with chunked item re-encoding, optional CPU AdamW offload, and `torchrun` support.
 
 ![Trainer lifecycle: monitor validation metrics each epoch, save improving checkpoints, and restore the best weights at the end](/img/diagrams/en/trainer_lifecycle.svg)
 

@@ -76,7 +76,7 @@ def test_tiger_beam_ranks_only_eligible_catalog_items(tmp_path):
     pytest.importorskip("transformers")
     from transformers import T5Config
 
-    from benchmarks.full_runs.movielens_tiger import TigerTrial
+    from benchmarks.full_runs.movielens_sequence.tiger import TigerTrial
     from torch_rechub.models.generative.tiger import TIGERModel
 
     source = tmp_path / "ratings.dat"
@@ -103,7 +103,7 @@ def test_tiger_beam_ranks_only_eligible_catalog_items(tmp_path):
 
 def test_tiger_tokenize_history_right_pads_and_prepends_user_token(tmp_path):
     pytest.importorskip("transformers")
-    from benchmarks.full_runs.movielens_tiger import TigerTrial
+    from benchmarks.full_runs.movielens_sequence.tiger import TigerTrial
 
     source = tmp_path / "ratings.dat"
     source.write_text("10::1::4::1\n10::2::4::2\n10::3::4::3\n10::4::4::4\n", encoding="utf-8")
@@ -153,3 +153,20 @@ def test_movielens_sequence_resolve_cli_options(tmp_path):
     assert output_name == "movielens_sequence_hllm_1b"
     assert exist_ok is False
     assert distributed_allowed is True
+
+
+def test_full_cli_registers_dataset_specific_options_only_for_movielens_sequence():
+    import argparse
+
+    from benchmarks.full import _peek_dataset
+    from benchmarks.full_runs.movielens_sequence import add_cli_arguments
+
+    assert _peek_dataset(["movielens_sequence", "--models", "HLLM-1B", "--movies", "m.dat"]) == "movielens_sequence"
+    assert _peek_dataset(["--device", "cpu", "criteo"]) == "criteo"
+    assert _peek_dataset(["--help"]) is None
+
+    parser = argparse.ArgumentParser()
+    add_cli_arguments(parser)
+    parsed = parser.parse_args(["--movies", "movies.dat", "--offload-optimizer"])
+    assert parsed.movies.name == "movies.dat"
+    assert parsed.offload_optimizer is True

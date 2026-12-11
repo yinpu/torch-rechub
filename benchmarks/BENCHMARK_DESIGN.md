@@ -9,6 +9,7 @@
 | 数据集 | 测试对象 | 主要用途 |
 | --- | --- | --- |
 | MovieLens-1M | 每位用户最后一次交互的电影，从其历史之外的电影库中检索 | 按验证 NDCG@10 选权重，测试时报告用户平均 AUC（GAUC）以及 K=5、10 的 Recall、Hit 和 NDCG |
+| MovieLens-1M（序列与生成式） | 同留一法切分；每用户取验证前最近最多 201 条交互组成单条序列（647,619 个训练目标） | 在受控对比脚本中比较 SASRec、HSTU、HLLM、TIGER 与端到端 HLLM-1B；验证 NDCG@10 选权重，全库过滤历史后报告 GAUC（适用模型）与 K=5、10 的 Hit/Recall/NDCG |
 | Criteo、Avazu_x1 | 每条广告曝光的点击标签 | 比较 CTR 模型 |
 | Amazon Electronics | 每位用户最后一次交互搭配一个采样负例 | 评估 DIN 区分真实交互与采样物品的能力 |
 | Census-Income | 每条人口普查记录的收入与婚姻状态 | 比较多任务模型 |

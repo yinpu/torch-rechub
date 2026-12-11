@@ -10,7 +10,7 @@ sidebar: {"label": "Generative Models"}
 Advances in large models and autoregressive sequence architectures have made **generative recommendation** a major research direction: a unified sequence generation task can replace a cascade of recommendation modules. Torch-RecHub implements two representative approaches in `torch_rechub.models.generative`.
 
 1. **Large-scale discriminative autoregressive sequence models (`HSTUModel` and `HLLMModel`)**
-   These models encode the context at each position in a user's interaction history. At each step, they predict the next item by scoring the candidate vocabulary with dot products or temperature-scaled cosine similarity. Both use `SeqTrainer`.
+   These models encode the context at each position in a user's interaction history. At each step, they predict the next item by scoring the candidate vocabulary with dot products or temperature-scaled cosine similarity. `HSTUModel` and cached-embedding `HLLMModel` use `SeqTrainer`; end-to-end hierarchical `HLLMModel` (`from_backbones`) uses `HLLMTrainer`.
 2. **Generative retrieval with discrete semantic IDs (`RQVAEModel` and `TIGERModel`)**
    A multi-stage residual vector quantizer (`RQVAEModel`) compresses dense item content representations into hierarchical discrete codes, or semantic IDs, such as `<a_12><b_7><c_91>`. An encoder-decoder (`TIGERModel`) then generates the next item's semantic ID autoregressively with trie-constrained beam search.
 
@@ -111,8 +111,8 @@ logits = model(seq_tokens, time_diffs)  # Output shape: [16, 50, vocab_size]
 
 | Parameter | Type | Description | Default |
 | :--- | :--- | :--- | :--- |
-| `item_embeddings` | `Tensor \| str` | Two-dimensional item representation tensor, or the path to a `.pt` file readable with `torch.load` | Required |
-| `vocab_size` | `int` | Vocabulary size including `PAD=0`. Must equal `item_embeddings.shape[0]`. | Required |
+| `item_embeddings` | `Tensor \| str` | Two-dimensional item representation tensor, or the path to a `.pt` file readable with `torch.load` (required in cached mode) | `None` |
+| `vocab_size` | `int` | Vocabulary size including `PAD=0`. Must equal `item_embeddings.shape[0]` (required in cached mode). | `None` |
 | `d_model` | `int` | Hidden dimension of the user-side Transformer | `512` |
 | `project_items` | `bool` | Set to `True` to learn a projection when `d_model != item_embeddings.shape[1]` | `False` |
 | `n_heads` / `n_layers` | `int` | Number of heads / layers in the causal Transformer | `8` / `4` |
@@ -201,9 +201,13 @@ tokenizer = TIGERModel.build_tokenizer(["<a_0>", "<a_1>", "<b_0>", "<b_1>", "<c_
 config = T5Config(
     vocab_size=len(tokenizer),
     d_model=128,
-    d_ff=512,
+    d_kv=64,
+    d_ff=1024,
     num_layers=4,
-    num_heads=4,
+    num_decoder_layers=4,
+    num_heads=6,
+    dropout_rate=0.1,
+    initializer_factor=0.1,
     pad_token_id=tokenizer.pad_token_id,
     eos_token_id=tokenizer.eos_token_id,
     decoder_start_token_id=tokenizer.pad_token_id,

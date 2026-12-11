@@ -11,7 +11,7 @@ Torch-RecHub 将不同推荐学习范式的训练循环、负采样逻辑、正�
 - **`CTRTrainer`**：面向点击率预估与单目标精排模型（如 `DeepFM`、`DCNv2`、`DIN`、`DIEN`）；
 - **`MatchTrainer`**：面向双塔、多兴趣与会话序列召回模型（如 `DSSM`、`YouTubeDNN`、`MIND`、`SASRec`）；
 - **`MTLTrainer`**：面向多目标联合学习模型（如 `SharedBottom`、`ESMM`、`MMOE`、`PLE`、`AITM`）；
-- **`SeqTrainer`**：面向大规模自回归序列推荐模型（`HSTUModel`、`HLLMModel`）。
+- **`SeqTrainer`**：面向大规模自回归序列推荐模型（`HSTUModel` 与离线缓存模式 `HLLMModel`）；如需端到端联合微调双 LLM（`HLLMModel.from_backbones`），`torch_rechub.trainers` 另提供步进训练引擎 **`HLLMTrainer`**（提供 `backward` / `step` / `train_step` / `item_vectors`，支持分块物品重编码、CPU AdamW 卸载与 `torchrun` 多卡训练）。
 
 ![训练器生命周期：逐轮监控验证指标，动态更新最优检查点并在结束时自动回滚至最佳权重](/img/diagrams/zh/trainer_lifecycle.svg)
 

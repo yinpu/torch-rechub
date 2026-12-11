@@ -154,3 +154,20 @@ def test_hllm_cached_user_model_with_gradient_checkpointing_and_projection():
     logits.sum().backward()
     assert model.item_embeddings.grad is not None
     assert torch.equal(model.item_embeddings.grad[0], torch.zeros(24))
+
+
+def test_hllm_multiple_sampled_loss_calls_before_single_backward():
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.LlamaConfig(vocab_size=12, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)
+    model = HLLMModel.from_backbones(transformers.LlamaModel(cfg), transformers.LlamaModel(cfg), max_text_length=3)
+
+    states_a = torch.randn(2, 16, requires_grad=True)
+    states_b = torch.randn(2, 16, requires_grad=True)
+    positives = torch.randn(2, 16)
+    negatives = torch.randn(3, 16)
+
+    loss = model.sampled_loss(states_a, positives, negatives) + model.sampled_loss(states_b, positives, negatives)
+    loss.backward()
+
+    assert model.logit_scale.grad is not None
+    assert states_a.grad is not None and states_b.grad is not None

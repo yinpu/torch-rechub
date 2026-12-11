@@ -1,6 +1,6 @@
 ---
 title: "Benchmark 基准评测"
-description: "Torch-RecHub 在五大公开全量数据集上的标准化评测协议、对比结果与一键复现指南"
+description: "Torch-RecHub 在公开全量数据集（含序列与生成式推荐）上的标准化评测协议、对比结果与一键复现指南"
 sidebar: {"label": "Benchmark"}
 ---
 
@@ -85,6 +85,23 @@ sidebar: {"label": "Benchmark"}
 | **SharedBottom** | **0.698530** | **0.795083** |
 | **AITM** | 0.692870 | 0.770054 |
 
+### 6. MovieLens-1M（序列与生成式推荐） [#_6-movielens-1m-序列与生成式推荐]
+
+**评测协议**：在 MovieLens-1M（`1,000,209` 条交互、`6,040` 位用户、`3,706` 部电影）上采用同一份留一法时间切分（稳定排序保留同秒原始顺序）。训练沿用每用户一条最近序列的切分，从验证前交互中保留最近最多 201 条（200 长度输入窗口，共 `647,619` 个有效下一物品目标）。`SASRec`、`HSTU` 与缓存模式 `HLLM` 在受控对比脚本（`benchmarks/full_runs/movielens_sequence/`）中共享相同批序、宽度（`32` 维 / 2 层 / 2 头 / Dropout `0.2`）、温度缩放（`0.1`）全词表交叉熵与 `AdamW(lr=1e-3, weight_decay=1e-5)`，在种子 `2022 / 2023 / 2024` 上各训练 10 轮；`TIGER` 采用论文对齐 T5（`d_model=128, d_kv=64, d_ff=1024, 4+4 层, 6 头, initializer_factor=0.1`）、2,000 哈希用户 token 与 20 物品右填充历史，每轮覆盖全部 `647,619` 个目标，以 `AdamW(lr=3e-3, weight_decay=0.01)` + 5% 预热余弦退火训练 10 轮，20 路前缀树受限束搜索评估；`HLLM-1B` 通过 `HLLMModel.from_backbones` 与 `HLLMTrainer` 端到端联合微调双 `TinyLlama-1.1B-intermediate-step-1431k-3T` 塔 5 轮（每步 128 条序列、512 个采样负例、`lr=1e-4`、种子 `2022`）。
+
+| 模型 | 设置摘要 | GAUC ↑ | Recall@5 / Hit@5 ↑ | Recall@10 / Hit@10 ↑ | NDCG@5 ↑ | NDCG@10 ↑ |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| **HLLM-1B** | 端到端双塔 TinyLlama-1.1B，5 轮（单种子 2022） | **0.931206** | **0.177483** | **0.261921** | 0.117850 | **0.145131** |
+| **HSTU** | 32 维 / 2 层，10 轮（3 种子均值） | 0.927525 | 0.175773 | 0.256291 | **0.117937** | 0.143949 |
+| **HLLM** | 32 维 / 2 层，可训练语义初始化，10 轮（3 种子均值） | 0.927540 | 0.164073 | 0.242329 | 0.110496 | 0.135710 |
+| **SASRec** | 32 维 / 2 层，10 轮（3 种子均值） | 0.924747 | 0.163135 | 0.239680 | 0.110517 | 0.135133 |
+| **TIGER** | 论文 T5（128 维 / 4+4 层，`init=0.1`），10 轮（3 种子均值） | — | 0.162141 | 0.236976 | 0.109576 | 0.133655 |
+
+:::info[序列与生成式评测细节说明]
+- `SASRec`、`HSTU`、`HLLM`、`TIGER` 在 Tesla T4 上使用混合精度完成 3 种子评测；`HLLM-1B` 复用同一份 `interactions.csv` 切分。`TIGER` 输出受限束搜索的 Top-K 排序，故不适用全库 `GAUC`。
+- 关于 `HLLM` 在短文本场景下为何建议开启 `freeze_item_embeddings=False`，以及 `TIGER` 在 `AdamW` 下为何需要 `T5Config(initializer_factor=0.1)` 的消融与根因诊断，详见 [HLLM 复现说明](/zh/blog/hllm_reproduction) 与 [TIGER 复现说明](/zh/blog/tiger_reproduction)。
+:::
+
 ---
 
 ## 全量基准复现与自定义数据集评测
@@ -120,6 +137,21 @@ uv run python -m benchmarks.full census \
     --models MMOE PLE \
     --epochs 10 \
     --output benchmark_results/census_10
+
+# 复现 MovieLens-1M 序列与生成式模型（SASRec / HSTU / HLLM / TIGER）
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --data /path/to/ml-1m/ratings.dat \
+    --models SASRec HSTU HLLM TIGER \
+    --item-artifacts /path/to/movie-artifacts \
+    --device cuda:0
+
+# 端到端微调 HLLM-1B（单卡支持 --offload-optimizer 卸载 CPU AdamW；多卡可用 torchrun 启动）
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --models HLLM-1B \
+    --data /path/to/interactions.csv \
+    --movies /path/to/ml-1m/movies.dat \
+    --output outputs/ml1m_hllm_1b \
+    --device cuda:0 --offload-optimizer
 ```
 
 运行完成后，输出目录下将自动生成 Markdown 汇总表 `suite.md` 与记录完整软硬件环境、Git 版本及原始分数的结构化归档文件 `suite.yaml`。
@@ -129,6 +161,7 @@ uv run python -m benchmarks.full census \
 | 套件标识 | 数据集路径格式要求与获取地址 | 支持切换的内置模型 |
 | :--- | :--- | :--- |
 | `movielens` | 已有 `ml-1m.csv` 可直接使用。使用 [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) 原始数据时，将三份 `.dat` 文件放在 `examples/matching/data/ml-1m/` 下。从仓库根目录先执行 `cd examples/matching`，再执行 `python data/ml-1m/preprocess_ml.py`，CSV 会生成在这三份文件所在的目录。 | `YoutubeDNN`、`MIND`、`ComirecDR`、`ComirecSA`、`DSSM`、`GRU4Rec`、`NARM`、`STAMP`、`SASRec`、`SINE` |
+| `movielens_sequence` | [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) 原始 `ratings.dat` 或已生成的 `interactions.csv`；运行 `HLLM` / `TIGER` 需传入 `--item-artifacts`（含 `movie_id_map.json`、`item_embeddings.pt`、`semantic_ids.json`）；运行 `HLLM-1B` 需传入 `--movies movies.dat` 并安装 `--extra generative`。 | `SASRec`、`HSTU`、`HLLM`、`TIGER`、`HLLM-1B` |
 | `criteo` | 下载 [Criteo 7 分卷压缩包](https://aistudio.baidu.com/dataset/detail/389642) 解压合并后的 `criteo.csv` | `WideDeep`、`DeepFM`、`DCN` |
 | `avazu` | 包含 `train.csv`、`valid.csv`、`test.csv` 的原始压缩包 [Avazu_x1.zip](https://zenodo.org/records/5700987) | `WideDeep`、`DeepFM`、`DCN` |
 | `amazon` | 包含 `user_id`、`item_id`、`cate_id`、`time` 四列的完整 CSV（[Amazon Electronics](https://aistudio.baidu.com/dataset/detail/355993)） | `DIN` |
