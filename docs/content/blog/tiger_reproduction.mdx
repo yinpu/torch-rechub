@@ -151,3 +151,5 @@ For real data, first follow [Reproducing HLLM](/blog/hllm_reproduction) to gener
    During `test`, point `--ckpt_path` to the training `--output_dir` that contains the extended vocabulary saved after `add_tokens` and `resize_token_embeddings`. Loading the original base tokenizer at test time loses the semantic tokens.
 3. **The semantic ID collision rate is too high.**
    Different items with identical code tuples make decoding ambiguous. Increase the codebook sizes in `num_emb_list`, add quantization stages, or use nonzero `sk_epsilons` for Sinkhorn optimal-transport balancing at the final RQ-VAE stage. Append a distinguishing suffix index to resolve collisions.
+4. **Training from scratch with AdamW converges very slowly or stalls near popularity baselines.**
+   Hugging Face `T5Config` defaults to `initializer_factor=1.0`, which initializes `shared.weight` with `std = 1.0` for T5X's Adafactor optimizer. When training from scratch with `AdamW`, set `initializer_factor=0.1` in `T5Config` (already the default in the offline example scripts and `benchmarks/full_runs/movielens_tiger.py`) so token embeddings and attention weights update at compatible scales.

@@ -1334,14 +1334,11 @@ own PyArrow Dataset/Scanner, and yields dicts of column tensors batch by batch.
 
 Single HLLM Transformer block with self-attention and FFN.
 
-This block is similar to HSTULayer but designed for HLLM which uses
-pre-computed item embeddings as input instead of learnable token embeddings.
-
 **参数**
 
-- `d_model` (`int`): Hidden dimension.
-- `n_heads` (`int`): Number of attention heads.
-- `dropout` (`float`): Dropout rate.
+- `d_model` (`int, default=512`): Hidden dimension.
+- `n_heads` (`int, default=8`): Number of attention heads.
+- `dropout` (`float, default=0.1`): Dropout rate.
 
 ###### `HLLMTransformerBlock.forward` {#hllmtransformerblock-forward}
 
@@ -1353,65 +1350,142 @@ Forward pass.
 
 **参数**
 
-- `x` (`Tensor`): Input of shape (B, L, D).
-- `rel_pos_bias` (`Tensor, optional`): Relative position bias.
+- `x` (`torch.Tensor`): Input tensor of shape ``(B, L, D)``.
+- `rel_pos_bias` (`torch.Tensor, optional`): Relative position bias broadcastable to ``(B, H, L, L)``.
+- `padding_mask` (`torch.Tensor, optional`): Boolean mask of shape ``(B, L)`` where ``True`` marks valid tokens.
 
 **返回**
 
-- `Tensor` (`Output of shape (B, L, D).`)
+- `torch.Tensor`: Encoded sequence of shape ``(B, L, D)``.
 
 ##### `HLLMModel` {#hllmmodel}
 
 HLLM: Hierarchical Large Language Model for Recommendation.
 
-This is a lightweight implementation of HLLM that uses pre-computed item
-embeddings as input. The original ByteDance HLLM uses end-to-end training
-with both Item LLM and User LLM, but this implementation focuses on the
-sequence encoder for resource efficiency. By default it is an HLLM-inspired
-baseline, not a pretrained User LLM or full end-to-end paper reproduction.
+Supports both training regimes of ByteDance HLLM:
 
-Architecture:
-    - Item Embeddings: Pre-computed using LLM (offline, frozen)
-      Format: "{item_prompt}title: {title}description: {description}"
-      where item_prompt = "Compress the following sentence into embedding: "
-    - User LLM: Transformer blocks that model user sequences (trainable)
-    - Scoring Head: Dot product between user representation and item embeddings
+1. **End-to-end Hierarchical LLM mode** (paper HLLM): Pass separate causal
+   decoder backbones ``item_llm`` and ``user_llm`` (or use
+   :meth:`from_backbones`). The Item LLM appends a learned ``item_token`` to
+   tokenized item text to extract item embeddings, and the User LLM encodes
+   sequences of those embeddings via ``inputs_embeds`` with joint fine-tuning
+   under cosine NCE loss (:class:`~torch_rechub.trainers.HLLMTrainer`).
+2. **Cached-embedding mode** (lightweight single-GPU baseline): Pass
+   pre-computed ``item_embeddings`` and ``vocab_size``. By default item
+   vectors stay frozen (``freeze_item_embeddings=True``); setting
+   ``freeze_item_embeddings=False`` lets semantic-initialized item vectors
+   adapt jointly with the user sequence encoder via
+   :class:`~torch_rechub.trainers.SeqTrainer`.
 
-Reference:
-    ByteDance HLLM: https://github.com/bytedance/HLLM
+Reference
+---------
+Chen et al., "HLLM: Enhancing Sequential Recommendations via Hierarchical
+Large Language Models for Item and User Modeling", 2024.
+https://github.com/bytedance/HLLM
 
 **参数**
 
-- `item_embeddings` (`Tensor or str`): Pre-computed item embeddings of shape
-  (vocab_size, d_model), or path to a .pt file containing embeddings.
-  Row ``i`` must correspond to vocab token ``i`` and row 0 is PAD.
-- `vocab_size` (`int`): Vocabulary size including PAD.
-- `d_model` (`int`): Hidden dimension. Should match item embedding dimension.
-  Default: 512. TinyLlama uses 2048, Baichuan2 uses 4096.
-- `n_heads` (`int`): Number of attention heads. Default: 8.
-- `n_layers` (`int`): Number of transformer blocks. Default: 4.
-- `max_seq_len` (`int`): Maximum sequence length. Default: 256.
-  Official uses MAX_ITEM_LIST_LENGTH=50.
-- `dropout` (`float`): Dropout rate. Default: 0.1.
-- `use_rel_pos_bias` (`bool`): Whether to use relative position bias. Default: True.
-- `use_time_embedding` (`bool`): Whether to use time embeddings. Default: True.
-- `num_time_buckets` (`int`): Number of time buckets. Default: 2048.
-- `time_bucket_fn` (`str`): Time bucketization function ('sqrt' or 'log'). Default: 'sqrt'.
-- `temperature` (`float`): Temperature for cos-sim logits. Default: 0.07
-  (matches official ByteDance HLLM logit_scale = log(1/0.07)).
-  item_embeddings and user representation are both L2-normalized,
-  so logits = cos(x, emb) / temperature, bounded in [-1/T, +1/T].
-  Loss functions should be configured with their own temperature=1.0
-  to avoid double scaling.
-- `user_model` (`nn.Module, optional`): Supplied pretrained causal base model,
-  e.g. AutoModel, returning last_hidden_state from inputs_embeds.
-  Its hidden size must match d_model. A causal-LM vocabulary head is
-  not needed. No checkpoint is downloaded by this class.
-- `project_items` (`bool`): Default False preserves the dimension check.
-  True allows a small trainable projection from cached LLM embeddings
-  to d_model; this is a resource-saving approximation, not paper HLLM.
-- `learn_temperature` (`bool`): Default False preserves fixed temperature.
-  True learns a logit scale clamped to [1, 100], like the reference.
+- `item_embeddings` (`torch.Tensor or str, optional`): Pre-computed item embeddings of shape ``(vocab_size, emb_dim)`` or path
+  to a ``.pt`` file (cached mode). Row ``i`` corresponds to token ``i``
+  and row ``0`` is PAD.
+- `vocab_size` (`int, optional`): Vocabulary size including PAD (cached mode).
+- `d_model` (`int, default=512`): Hidden dimension of the user encoder in cached mode. In hierarchical
+  mode, inferred from ``item_llm.config.hidden_size``.
+- `n_heads` (`int, default=8`): Number of attention heads for the scratch Transformer encoder.
+- `n_layers` (`int, default=4`): Number of scratch Transformer blocks.
+- `max_seq_len` (`int, default=256`): Maximum user history length in cached mode.
+- `dropout` (`float, default=0.1`): Dropout rate for the scratch Transformer encoder.
+- `use_rel_pos_bias` (`bool, default=True`): Whether to add relative position bias in scratch Transformer blocks.
+- `use_time_embedding` (`bool, default=True`): Whether to add time-difference bucket embeddings in cached mode.
+- `num_time_buckets` (`int, default=2048`): Number of time buckets in cached mode.
+- `time_bucket_fn` (`{'sqrt', 'log'}, default='sqrt'`): Time bucketization function in cached mode.
+- `temperature` (`float, default=0.07`): Initial temperature for cosine-similarity logits (matches official
+  ByteDance HLLM ``logit_scale = log(1 / 0.07)``).
+- `user_model` (`nn.Module, optional`): Supplied pretrained causal base model accepting ``inputs_embeds`` in
+  cached-embedding mode.
+- `project_items` (`bool, default=False`): Allow a trainable linear projection from cached ``item_embeddings``
+  dimension to ``d_model`` when dimensions differ.
+- `learn_temperature` (`bool, default=False`): Learn a clamped ``logit_scale`` parameter in ``[1, 100]`` in cached mode.
+  Always enabled in end-to-end hierarchical mode.
+- `freeze_item_embeddings` (`bool, default=True`): In cached mode, keep ``item_embeddings`` frozen as a buffer when
+  ``True``, or fine-tune them as a trainable ``nn.Parameter`` initialized
+  from the pre-computed text embeddings when ``False``.
+- `item_llm` (`nn.Module, optional`): Causal decoder backbone (e.g. ``LlamaModel``) for end-to-end Item LLM
+  encoding. Must be provided together with ``user_llm``.
+- `user_llm` (`nn.Module, optional`): Separate causal decoder backbone for end-to-end User LLM modeling. Must
+  be provided together with ``item_llm``.
+- `max_text_length` (`int, default=256`): Maximum item text length (excluding the appended ``item_token``) used
+  to right-align ``position_ids`` in hierarchical mode.
+- `negative_threshold` (`float, default=0.99`): Cosine similarity threshold above which sampled negatives are masked
+  as false negatives in :meth:`sampled_loss`.
+
+###### `HLLMModel.from_backbones` {#hllmmodel-from-backbones}
+
+```python
+from_backbones(cls, item_llm, user_llm, *, max_text_length = 256, negative_threshold = 0.99, temperature = 0.07)
+```
+
+Construct an end-to-end hierarchical HLLM from Item and User LLMs.
+
+###### `HLLMModel.encode_items` {#hllmmodel-encode-items}
+
+```python
+encode_items(self, input_ids, attention_mask)
+```
+
+Encode tokenized item text by appending the learned ``item_token``.
+
+**参数**
+
+- `input_ids` (`torch.Tensor`): Left-padded item token IDs of shape ``(B, T)``.
+- `attention_mask` (`torch.Tensor`): Boolean or binary mask of shape ``(B, T)``.
+
+**返回**
+
+- `torch.Tensor`: Item embeddings of shape ``(B, d_model)``.
+
+###### `HLLMModel.encode_users` {#hllmmodel-encode-users}
+
+```python
+encode_users(self, item_vectors, attention_mask)
+```
+
+Encode sequences of item vectors with the causal User LLM.
+
+**参数**
+
+- `item_vectors` (`torch.Tensor`): Sequence of item vectors of shape ``(B, L, d_model)``.
+- `attention_mask` (`torch.Tensor`): Attention mask of shape ``(B, L)``.
+
+**返回**
+
+- `torch.Tensor`: Hidden user states of shape ``(B, L, d_model)``.
+
+###### `HLLMModel.clamp_logit_scale` {#hllmmodel-clamp-logit-scale}
+
+```python
+clamp_logit_scale(self)
+```
+
+Constrain the learned score multiplier to the reference range ``[1, 100]``.
+
+###### `HLLMModel.sampled_loss` {#hllmmodel-sampled-loss}
+
+```python
+sampled_loss(self, states, positives, negatives)
+```
+
+Sum the cosine NCE loss over valid next-item targets with false-negative masking.
+
+**参数**
+
+- `states` (`torch.Tensor`): User hidden states at valid target positions, shape ``(N, d_model)``.
+- `positives` (`torch.Tensor`): Positive target item vectors, shape ``(N, d_model)``.
+- `negatives` (`torch.Tensor`): Shared negative item vectors, shape ``(M, d_model)``.
+
+**返回**
+
+- `torch.Tensor`: Scalar summed cross-entropy loss.
 
 ###### `HLLMModel.encode` {#hllmmodel-encode}
 
@@ -1419,24 +1493,41 @@ Reference:
 encode(self, seq_tokens, time_diffs = None)
 ```
 
-Encode history into states, masking PAD keys and PAD outputs.
+Encode history into states in cached-embedding mode, masking PAD keys and outputs.
 
 **参数**
 
-- `seq_tokens` (`Tensor`): Item token IDs of shape (B, L).
-- `time_diffs` (`Tensor, optional`): Time differences in seconds of shape (B, L).
+- `seq_tokens` (`torch.Tensor`): Item token IDs of shape ``(B, L)``.
+- `time_diffs` (`torch.Tensor, optional`): Time differences in seconds of shape ``(B, L)``.
 
 **返回**
 
-- `Tensor` (`States of shape (B, L, d_model).`)
+- `torch.Tensor`: States of shape ``(B, L, d_model)``.
 
 ###### `HLLMModel.score_items` {#hllmmodel-score-items}
 
 ```python
-score_items(self, states, item_ids = None, paired = False)
+score_items(self, states, item_ids = None, paired = False, item_vectors = None)
 ```
 
-Cosine scores for all candidates, or one paired item per state.
+Compute temperature-scaled cosine similarity scores against candidate items.
+
+Works in both cached-embedding mode (looking up ``self.item_embeddings``)
+and end-to-end hierarchical mode (when pre-encoded ``item_vectors`` are
+supplied).
+
+**参数**
+
+- `states` (`torch.Tensor`): User hidden states of shape ``(..., d_model)``.
+- `item_ids` (`torch.Tensor, optional`): Subset or paired indices into the item table.
+- `paired` (`bool, default=False`): If ``True``, score one paired item vector per state.
+- `item_vectors` (`torch.Tensor, optional`): Externally encoded candidate item vectors (e.g. from
+  :meth:`encode_items` or :meth:`HLLMTrainer.item_vectors`). Required
+  in hierarchical mode.
+
+**返回**
+
+- `torch.Tensor`: Scaled cosine similarity scores.
 
 ###### `HLLMModel.get_item_embeddings` {#hllmmodel-get-item-embeddings}
 
@@ -1444,15 +1535,20 @@ Cosine scores for all candidates, or one paired item per state.
 get_item_embeddings(self, item_ids = None)
 ```
 
-Normalized candidate vectors, including the optional projection.
+Normalized candidate vectors in cached mode, including the optional projection.
 
 ###### `HLLMModel.forward` {#hllmmodel-forward}
 
 ```python
-forward(self, seq_tokens, time_diffs = None)
+forward(self, *args, **kwargs)
 ```
 
-Preserve the full-vocabulary forward API.
+Forward pass dispatching by mode.
+
+- Cached mode: ``forward(seq_tokens, time_diffs=None)`` returns
+  full-vocabulary logits ``(B, L, vocab_size)``.
+- Hierarchical mode: ``forward(item_input_ids, item_attention_mask,
+  histories, targets, negatives)`` returns the summed sampled NCE loss.
 
 #### `hstu` {#hstu}
 
@@ -1919,7 +2015,19 @@ use_sk is retained for compatibility; export uses nearest codes and a collision 
 
 ##### `TIGERModel` {#tigermodel}
 
-未提供文档说明。
+TIGER: Transformer Index for Generative Recommenders.
+
+Extends ``T5ForConditionalGeneration`` with an offline semantic-ID
+vocabulary builder and temperature-scaled sequence cross-entropy loss.
+
+Reference
+---------
+Rajput et al., "Recommender Systems with Generative Retrieval", NeurIPS 2023.
+
+**参数**
+
+- `config` (`T5Config`): Hugging Face T5 configuration defining the encoder-decoder architecture
+  and semantic-token vocabulary size.
 
 ###### `TIGERModel.set_hyper` {#tigermodel-set-hyper}
 
@@ -1927,7 +2035,11 @@ use_sk is retained for compatibility; export uses nearest codes and a collision 
 set_hyper(self, temperature)
 ```
 
-未提供文档说明。
+Set the logit temperature applied in :meth:`ranking_loss`.
+
+**参数**
+
+- `temperature` (`float`): Positive temperature scalar dividing decoder logits.
 
 ###### `TIGERModel.build_tokenizer` {#tigermodel-build-tokenizer}
 
@@ -1943,7 +2055,16 @@ Offline semantic-token vocabulary; no natural-language checkpoint.
 ranking_loss(self, lm_logits, labels)
 ```
 
-未提供文档说明。
+Compute temperature-scaled cross-entropy over target semantic tokens.
+
+**参数**
+
+- `lm_logits` (`torch.Tensor`): Decoder vocabulary logits of shape ``(B, T, V)``.
+- `labels` (`torch.Tensor or None`): Target token IDs of shape ``(B, T)`` with ``-100`` ignored.
+
+**返回**
+
+- `torch.Tensor or None`: Scalar loss tensor when ``labels`` is provided, otherwise ``None``.
 
 ###### `TIGERModel.forward` {#tigermodel-forward}
 
@@ -3524,6 +3645,96 @@ Draw the model; see utils.visualization.visualize_model for options.
 
 Inputs are generated from model features unless input_data is provided.
 Example: trainer.visualization(save_path="model.png", depth=3).
+
+### `hllm_trainer` {#hllm-trainer}
+
+模块: `torch_rechub.trainers.hllm_trainer`
+
+#### `HLLMTrainer` {#hllmtrainer}
+
+Trainer for end-to-end hierarchical :class:`~torch_rechub.models.generative.HLLMModel`.
+
+Applies one optimizer update per global batch of next-item targets while
+bounding activation memory by micro-batching user sequences and re-encoding
+unique items in deterministic chunks during backward pass.
+
+**参数**
+
+- `model` (`HLLMModel`): End-to-end hierarchical ``HLLMModel`` initialized with ``item_llm`` and
+  ``user_llm``.
+- `item_input_ids` (`torch.Tensor`): Left-padded item token table of shape ``(vocab_size, max_len)`` with row
+  ``0`` reserved for padding.
+- `item_attention_mask` (`torch.Tensor`): Boolean mask matching ``item_input_ids``. Every real item (row ``>= 1``)
+  must contain at least one valid token.
+- `item_batch_size` (`int, default=64`): Number of unique items encoded per chunk.
+- `micro_batch_size` (`int, default=8`): Number of user sequences processed per user-tower micro-batch.
+- `mixed_precision` (`bool, default=False`): Enable BF16 autocast for Item LLM and User LLM forward passes.
+- `learning_rate` (`float, default=1e-4`): AdamW learning rate.
+- `weight_decay` (`float, default=0.01`): AdamW weight decay.
+- `max_grad_norm` (`float, optional`): If provided, clip global gradient norm before each optimizer step.
+- `offload_directory` (`str or Path, optional`): If provided, keep FP32 master weights and first moments on CPU and map
+  AdamW second moments to a file inside this directory.
+
+##### `HLLMTrainer.item_vectors` {#hllmtrainer-item-vectors}
+
+```python
+item_vectors(self, item_ids)
+```
+
+Encode selected real items into a table indexed by catalog IDs.
+
+**参数**
+
+- `item_ids` (`torch.Tensor`): 1D tensor of 1-based item catalog IDs to encode.
+
+**返回**
+
+- `torch.Tensor`: Dense table of shape ``(vocab_size, d_model)`` containing encoded
+  item vectors at ``item_ids`` and zeros elsewhere.
+
+##### `HLLMTrainer.backward` {#hllmtrainer-backward}
+
+```python
+backward(self, histories, labels, negatives)
+```
+
+Populate gradients for one global step and return the summed loss and target count.
+
+**参数**
+
+- `histories` (`torch.Tensor`): Left-padded item ID histories of shape ``(B, L)``.
+- `labels` (`torch.Tensor`): Shifted next-item target IDs of shape ``(B, L)`` with ``0`` for PAD.
+- `negatives` (`torch.Tensor`): Shared negative item IDs of shape ``(M,)``.
+
+**返回**
+
+- `tuple[float, int]`: ``(summed_loss, target_count)`` across the global batch.
+
+##### `HLLMTrainer.step` {#hllmtrainer-step}
+
+```python
+step(self)
+```
+
+Apply one optimizer update and clear gradients.
+
+##### `HLLMTrainer.train_step` {#hllmtrainer-train-step}
+
+```python
+train_step(self, histories, labels, negatives)
+```
+
+Run one full global backward pass and optimizer step.
+
+**参数**
+
+- `histories` (`torch.Tensor`): Left-padded item ID histories of shape ``(B, L)``.
+- `labels` (`torch.Tensor`): Shifted next-item target IDs of shape ``(B, L)`` with ``0`` for PAD.
+- `negatives` (`torch.Tensor`): Shared negative item IDs of shape ``(M,)``.
+
+**返回**
+
+- `tuple[float, int]`: ``(summed_loss, target_count)`` across the global batch.
 
 ### `match_trainer` {#match-trainer}
 

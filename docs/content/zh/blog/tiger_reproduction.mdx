@@ -151,3 +151,5 @@ uv run --extra generative python run_tiger_movielens.py \
    请确认 `test` 阶段加载的 `--ckpt_path` 指向训练阶段保存了扩展词表（已执行 `add_tokens` 与 `resize_token_embeddings`）的 `--output_dir`，切勿在测试阶段重新加载未经扩展的原始基础分词器。
 3. **语义 ID 冲突率（Collision Rate）过高**：
    多个不同物品落入完全相同的码字组合会导致解码歧义。可适当增大 `num_emb_list` 码本容量、增加量化级数，或在 RQ-VAE 末级启用非零 `sk_epsilons`（Sinkhorn 最优传输均衡分配）并在碰撞追加去重后缀索引。
+4. **使用 AdamW 从头训练 T5 时收敛极慢、指标停留在流行度基线附近**：
+   Hugging Face `T5Config` 默认 `initializer_factor=1.0`，会把共享词表 `shared.weight` 初始化为 `std = 1.0`（适配原论文 T5X 的 Adafactor）。切换为 `AdamW` 从头训练时，建议将 `T5Config(initializer_factor=0.1)`（离线示例脚本与 `benchmarks/full_runs/movielens_tiger.py` 均已默认设置），使词表权重与注意力权重在 AdamW 下保持匹配的更新尺度。

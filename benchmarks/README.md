@@ -35,28 +35,36 @@ WideDeep、DeepFM 和 DCN 使用同一训练、验证与测试切分，均训练
 
 ## MovieLens-1M 序列与生成式推荐
 
-[四模型评测结果与 HLLM、TIGER 低分诊断](./MOVIELENS_SEQUENCE_RESULTS.md)
+在同一份留一法时间切分上对比 `SASRec`、`HSTU`、`HLLM`、`TIGER` 与端到端 `HLLM-1B`。完整配置、低分根因诊断与复现哈希见[评测与对齐诊断报告](./MOVIELENS_SEQUENCE_RESULTS.md)。
+
+| 模型 | 训练口径 | GAUC | Recall@5 / Hit@5 | Recall@10 / Hit@10 | NDCG@5 | NDCG@10 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HLLM-1B | 端到端双塔 TinyLlama-1.1B，5 轮（单种子） | 0.931206 | 0.177483 | 0.261921 | 0.117850 | 0.145131 |
+| HSTU | 32 维 / 2 层，10 轮（3 种子均值） | 0.927525 | 0.175773 | 0.256291 | 0.117937 | 0.143949 |
+| HLLM | 32 维 / 2 层，可训练语义初始化，10 轮（3 种子均值） | 0.927540 | 0.164073 | 0.242329 | 0.110496 | 0.135710 |
+| SASRec | 32 维 / 2 层，10 轮（3 种子均值） | 0.924747 | 0.163135 | 0.239680 | 0.110517 | 0.135133 |
+| TIGER | 论文 T5（128 维 / 4+4 层，`init=0.1`），10 轮（3 种子均值） | — | 0.162141 | 0.236976 | 0.109576 | 0.133655 |
 
 ```bash
 python -m benchmarks.full movielens_sequence --data /path/to/ml-1m/ratings.dat --device cuda:0
 ```
 
-两个模型使用同一份时间切分。每位用户的最后两次交互分别作为验证和测试目标。训练沿用 [PR #296](https://github.com/datawhalechina/torch-rechub/pull/296) 的每用户一条序列，从剩余交互中保留最近最多 201 条，用最多 200 个输入位置逐位置预测下一件物品。验证和测试各使用最近最多 200 个物品 ID。时间戳用于确定顺序，同秒交互保留原始文件顺序。两个模型在三个相同的随机种子下共享样本顺序、全词表交叉熵、优化器和训练轮数，每次按验证 NDCG@10 选权重。
+上述模型共享同一份时间切分。每位用户的最后两次交互分别作为验证和测试目标。训练沿用 [PR #296](https://github.com/datawhalechina/torch-rechub/pull/296) 的每用户一条序列，从剩余交互中保留最近最多 201 条，用最多 200 个输入位置逐位置预测下一件物品（共 647,619 个训练目标）。验证和测试默认提供最近最多 200 个历史物品。时间戳用于确定顺序，同秒交互保留原始文件顺序。`SASRec`、`HSTU` 与缓存模式 `HLLM` 在三个相同的随机种子（`2022 / 2023 / 2024`）下共享样本顺序、全词表交叉熵、优化器和训练轮数，每次按验证 NDCG@10 选权重。
 
 评估时从全库中排除目标之前的所有已见物品，保留当前目标，包括重复交互。输出目录中的 `interactions.csv` 包含物品、用户、时间戳和切分标签，也可以直接通过 `--data` 复用。`context` 包含训练窗口的第一个输入及更早的交互，`train` 标记参与 next-item 损失的目标。`protocol.yaml` 记录各随机种子的训练参数、选中的轮次和测试指标。`suite.md` 和 `suite.yaml` 记录三个种子的测试均值。
 
-HLLM 和 TIGER 也可以在此切分上评估。`--item-artifacts` 指向包含 `movie_id_map.json` 的目录，映射值从 1 开始，按原始电影 ID 升序排列。HLLM 读取 `item_embeddings.pt` 中按映射排列的文本向量，补位为第 0 行。TIGER 读取 `semantic_ids.json`，每个映射编号对应唯一且等长的语义 ID。TIGER 需要 `generative` 依赖。
+`HLLM` 和 `TIGER` 也可以在同一切分上评估。`--item-artifacts` 指向包含 `movie_id_map.json` 的目录，映射值从 1 开始，按原始电影 ID 升序排列。`HLLM` 读取 `item_embeddings.pt` 中按映射排列的文本向量，补位为第 0 行。`TIGER` 读取 `semantic_ids.json`，每个映射编号对应唯一且等长的语义 ID。`TIGER` 需要 `generative` 依赖。
 
 ```bash
 python -m benchmarks.full movielens_sequence --data /path/to/ml-1m/ratings.dat \
-  --models HLLM TIGER --item-artifacts /path/to/movie-artifacts --device cuda:0
+  --models SASRec HSTU HLLM TIGER --item-artifacts /path/to/movie-artifacts --device cuda:0
 ```
 
-HLLM 冻结文本向量，学习到 32 维的投影和用户序列编码器，沿用全库物品交叉熵。TIGER 每轮为每位用户从同一训练窗口均匀抽取四个有效位置，优化语义 token 交叉熵，并用 20 路 beam search 评估。搜索时只保留能到达合法候选电影的前缀。报告的 TIGER 指标是 Hit 和 NDCG，GAUC 需要全库分数。
+缓存模式 `HLLM` 使用文本向量初始化物品表并保持物品向量可训练（`freeze_item_embeddings=False`），学习到 32 维的投影和用户序列编码器，沿用全库物品交叉熵。`TIGER` 采用与论文对齐的 T5 编解码器（`d_model=128, d_kv=64, d_ff=1024, 4+4 层, 6 头, initializer_factor=0.1`），以 2,000 哈希分桶的用户 token 拼接最近 20 个历史物品语义码作为输入，每轮覆盖同一训练窗口内的全部 647,619 个有效目标，以 `AdamW(lr=3e-3, batch_size=256)` 与 5% 预热余弦退火优化语义 token 交叉熵，并用 20 路前缀树受限 beam search 评估。搜索时只保留能到达合法候选电影的前缀。报告的 TIGER 指标是 Hit 和 NDCG，GAUC 需要全库分数。
 
 ### HLLM-1B 端到端训练
 
-安装 `benchmark` 和 `generative` 依赖后，从仓库根目录运行。`--data` 可传入已有的 `interactions.csv` 或原始 `ratings.dat`，`--movies` 指向同一份 MovieLens-1M 的 `movies.dat`。输出目录须为新目录。
+`HLLM-1B` 复用统一的 `HLLMModel.from_backbones(...)` 与 `HLLMTrainer` 接口，在端到端层次化模式下联合微调 Item LLM 与 User LLM。安装 `benchmark` 和 `generative` 依赖后，从仓库根目录运行。`--data` 可传入已有的 `interactions.csv` 或原始 `ratings.dat`，`--movies` 指向同一份 MovieLens-1M 的 `movies.dat`。输出目录须为新目录。
 
 ```bash
 python -m benchmarks.full movielens_sequence --models HLLM-1B \
