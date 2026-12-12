@@ -8,7 +8,7 @@ sidebar: {"label": "HLLM 复现说明"}
 
 **HLLM（Hierarchical Large Language Model for Recommendation）** 通过双层架构桥接开放域语义理解与个性化序列行为：底层 **Item LLM** 将物品标题、类目、简介等富文本压缩为稠密内容表征，上层 **User LLM / 序列编码器** 读取用户历史交互的物品表征序列，预测下一交互目标。
 
-Torch-RecHub 在统一的 `HLLMModel` 中同时支持**两阶段离线缓存模式**（预提取物品文本表征 + 轻量因果序列 Transformer，可选 `freeze_item_embeddings=False` 对语义初始化的物品向量联合微调）与**端到端层次化双 LLM 模式**（`HLLMModel.from_backbones` + `HLLMTrainer`）。下文先介绍单卡友好的两阶段复现流程，并在末尾给出 MovieLens-1M 消融对比与端到端 `HLLM-1B` 入口。
+Torch-RecHub 在统一的 `HLLMModel` 中同时支持**两阶段离线缓存模式**（预提取物品文本表征 + 轻量因果序列 Transformer，可选 `freeze_item_embeddings=False` 对语义初始化的物品向量联合微调）与**端到端层次化双 LLM 模式**（`HLLMModel.from_backbones` + `HLLMTrainer`）。下文先介绍单卡友好的两阶段复现流程，并在末尾给出 MovieLens-1M 消融对比与端到端层次化 `HLLM` 入口。
 
 ---
 
@@ -141,16 +141,16 @@ uv run --extra generative python examples/generative/run_hllm_amazon_books.py \
 
 ---
 
-## 五、显存优化、消融诊断与端到端 HLLM-1B [#五、显存优化与对比说明]
+## 五、显存优化、消融诊断与端到端层次化 HLLM [#五、显存优化与对比说明]
 
-- **显存控制**：全词表打分模式（`nce` / `cross_entropy`）需物化 `[B, L, V]` 张量；在大词表场景下切换 `--loss_type sampled_softmax`、通过 `--d_model` 将 2048/4096 维原始文本向量线性降维后再输入用户 Transformer，并开启 `--amp` 与 `--accumulation_steps`，即可在单张 16 GB 消费级显卡上平稳训练。
+- **显存控制**：全词表打分模式（`nce` / `cross_entropy`）需物化 `[B, L, V]` 张量；在大词表场景下切换 `--loss_type sampled_softmax`、通过 `--d_model` 将 2048/4096 维原始文本向量线性降维后再输入用户 Transformer，并开启 `--amp` 与 `--accumulation_steps`，有助于降低峰值显存占用。
 - **短文本场景下冻结与微调物品向量的消融对比**：在 MovieLens-1M 上，元数据仅包含片名和题材，冻结 384 维 MiniLM 文本向量叠加 32 维窄投影会明显限制协同过滤容量。在统一 MovieLens-1M 基准切分（固定种子 `2022` 与批序）下的对照如下：
 
 | 配置 | 10 轮验证 Hit@10 | 10 轮验证 NDCG@10 | 40 轮测试 Hit@10 |
 | :--- | ---: | ---: | ---: |
-| 32 维，冻结物品向量（旧默认） | 13.43% | 0.06908 | 16.31% |
+| 32 维，冻结物品向量（模型默认） | 13.43% | 0.06908 | 16.31% |
 | 128 维，冻结物品向量 | 18.92% | 0.10083 | 23.34% |
 | 32 维，语义初始化且可训练（`freeze_item_embeddings=False`） | **25.56%** | **0.13703** | **27.85%** |
 
-  因此当物品文本较短时，建议在缓存模式中传入 `--trainable_item_embeddings`（即 `freeze_item_embeddings=False`）。在 3 种子（`2022 / 2023 / 2024`、10 轮）基准评测中，该设置将缓存模式 `HLLM` 测试 `Hit@10` 从 `12.73%` 提升至 `24.23%`、`NDCG@10` 从 `0.06476` 提升至 `0.13571`。
-- **端到端双塔微调（`HLLM-1B`）**：通过 `HLLMModel.from_backbones` 与 `HLLMTrainer` 联合微调双 `TinyLlama-1.1B-intermediate-step-1431k-3T` 塔，在同一 MovieLens-1M 切分上仅 5 轮即可达到 `26.19% Hit@10 / 0.14513 NDCG@10 / 0.93121 GAUC`。完整五模型对比表及复现命令（含 `--offload-optimizer` 与 `torchrun` 多卡启动）见 [Benchmark 基准评测](/zh/tools/benchmark#_6-movielens-1m-序列与生成式推荐)。
+  在缓存模式的示例脚本中，可传入 `--trainable_item_embeddings`（即 `freeze_item_embeddings=False`）。在 3 种子（`2022 / 2023 / 2024`、10 轮）基准评测中，该设置将 `HLLM-Cached` 测试 `Hit@10` 从 `12.73%` 提升至 `24.23%`、`NDCG@10` 从 `0.06476` 提升至 `0.13571`。
+- **端到端双塔微调（`HLLM`）**：通过 `HLLMModel.from_backbones` 与 `HLLMTrainer` 联合微调双 `TinyLlama-1.1B-intermediate-step-1431k-3T` 塔，在同一 MovieLens-1M 切分上训练 5 轮（种子 2022）得到 `26.19% Hit@10 / 0.14513 NDCG@10 / 0.93121 GAUC`。完整五模型对比表及复现命令（含 `--offload-optimizer` 与 `torchrun` 多卡启动）见 [Benchmark 基准评测](/zh/tools/benchmark#_6-movielens-1m-序列与生成式推荐)。

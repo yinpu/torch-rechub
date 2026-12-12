@@ -1,6 +1,7 @@
 """HLLM: Hierarchical Large Language Model for Recommendation."""
 
 import math
+from typing import TYPE_CHECKING, overload
 
 import torch
 import torch.nn as nn
@@ -123,9 +124,9 @@ class HLLMTransformerBlock(nn.Module):
 class HLLMModel(nn.Module):
     """HLLM: Hierarchical Large Language Model for Recommendation.
 
-    Supports both training regimes of ByteDance HLLM:
+    Supports two training regimes:
 
-    1. **End-to-end Hierarchical LLM mode** (paper HLLM): Pass separate causal
+    1. **End-to-end Hierarchical LLM mode** (dual causal decoders): Pass separate causal
        decoder backbones `item_llm` and `user_llm` (or use `from_backbones`).
        The Item LLM appends a learned `item_token` to tokenized item text to
        extract item embeddings, and the User LLM encodes sequences of those
@@ -180,7 +181,7 @@ class HLLMModel(nn.Module):
         Allow a trainable linear projection from cached `item_embeddings`
         dimension to `d_model` when dimensions differ.
     learn_temperature : bool, default=False
-        Learn a clamped `logit_scale` parameter in `[1, 100]` in cached mode.
+        Learn a score multiplier `exp(logit_scale)` bounded to `[1, 100]` in cached mode.
         Always enabled in end-to-end hierarchical mode.
     freeze_item_embeddings : bool, default=True
         In cached mode, keep `item_embeddings` frozen as a buffer when `True`,
@@ -242,7 +243,7 @@ class HLLMModel(nn.Module):
             self.hierarchical = True
             self.item_llm = item_llm
             self.user_llm = user_llm
-            self.user_model = user_llm
+            self.user_model = None
             self.vocab_size = vocab_size
             self.d_model = item_llm.config.hidden_size
             self.n_heads = None
@@ -282,7 +283,7 @@ class HLLMModel(nn.Module):
 
         # Load item embeddings
         if isinstance(item_embeddings, str):
-            item_embeddings = torch.load(item_embeddings, map_location='cpu')
+            item_embeddings = torch.load(item_embeddings, map_location='cpu', weights_only=True)
 
         if item_embeddings.shape[0] != vocab_size:
             raise ValueError(f"item_embeddings.shape[0]={item_embeddings.shape[0]} "
@@ -431,9 +432,11 @@ class HLLMModel(nn.Module):
             self.logit_scale.clamp_(0, math.log(100))
 
     def _logit_scale(self):
-        """Return the active cosine-similarity scale factor without mutating parameters in place."""
+        """Project the learned parameter before scoring so gradients survive at either bound."""
         if self.logit_scale is not None:
-            return self.logit_scale.clamp(0, math.log(100)).exp()
+            # SeqTrainer and custom cached-mode loops do not call the HLLMTrainer step hook.
+            self.clamp_logit_scale()
+            return self.logit_scale.exp()
         return 1.0 / self.temperature
 
     def sampled_loss(self, states, positives, negatives):
@@ -569,23 +572,56 @@ class HLLMModel(nn.Module):
         items = self.item_embeddings if item_ids is None else self.item_embeddings[item_ids]
         return F.normalize(self.item_projection(items).float(), dim=-1, eps=1e-8)
 
-    def forward(self, *args, **kwargs):
-        """Forward pass dispatching by mode.
+    def compute_loss(self, item_input_ids, item_attention_mask, histories, targets, negatives):
+        """Encode item text and user histories end to end and return summed sampled NCE loss.
 
-        - Cached mode: `forward(seq_tokens, time_diffs=None)` returns
-          full-vocabulary logits `(B, L, vocab_size)`.
-        - Hierarchical mode: `forward(item_input_ids, item_attention_mask,
-          histories, targets, negatives)` returns the summed sampled NCE loss.
+        Parameters
+        ----------
+        item_input_ids : torch.Tensor
+            Left-padded real item token IDs of shape `(N_items, T)` (excluding PAD row 0).
+        item_attention_mask : torch.Tensor
+            Boolean or binary mask matching `item_input_ids`.
+        histories : torch.Tensor
+            Left-padded 1-based item ID histories of shape `(B, L)`.
+        targets : torch.Tensor
+            Shifted next-item target IDs of shape `(B, L)` with `0` for PAD.
+        negatives : torch.Tensor
+            Shared 1-based negative item IDs of shape `(M,)`.
+
+        Returns
+        -------
+        torch.Tensor
+            Scalar summed cosine NCE loss over all valid next-item targets.
         """
-        if self.hierarchical:
-            return self._forward_hierarchical(*args, **kwargs)
-        return self._forward_cached(*args, **kwargs)
-
-    def _forward_cached(self, seq_tokens, time_diffs=None):
-        return self.score_items(self.encode(seq_tokens, time_diffs))
-
-    def _forward_hierarchical(self, item_input_ids, item_attention_mask, histories, targets, negatives):
+        if not self.hierarchical:
+            raise RuntimeError("compute_loss() requires end-to-end hierarchical mode (item_llm and user_llm).")
         items = F.pad(self.encode_items(item_input_ids, item_attention_mask), (0, 0, 1, 0))
         states = self.encode_users(items[histories], histories.ne(0))
         valid = targets.ne(0)
         return self.sampled_loss(states[valid], items[targets[valid]], items[negatives])
+
+    if TYPE_CHECKING:
+
+        @overload
+        def forward(self, seq_tokens: torch.Tensor, time_diffs: torch.Tensor | None = None) -> torch.Tensor:
+            ...
+
+        @overload
+        def forward(self, item_input_ids: torch.Tensor, item_attention_mask: torch.Tensor, histories: torch.Tensor, targets: torch.Tensor, negatives: torch.Tensor) -> torch.Tensor:
+            ...
+
+    def forward(self, *args, **kwargs) -> torch.Tensor:
+        """Forward pass dispatching by mode.
+
+        - Cached mode: `forward(seq_tokens, time_diffs=None)` returns
+          full-vocabulary logits `(B, L, vocab_size)`.
+        - Hierarchical mode: delegates to `compute_loss(item_input_ids,
+          item_attention_mask, histories, targets, negatives)` and returns the
+          summed sampled NCE loss.
+        """
+        if self.hierarchical:
+            return self.compute_loss(*args, **kwargs)
+        return self._forward_cached(*args, **kwargs)
+
+    def _forward_cached(self, seq_tokens, time_diffs=None):
+        return self.score_items(self.encode(seq_tokens, time_diffs))

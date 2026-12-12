@@ -152,13 +152,13 @@ For real data, first follow [Reproducing HLLM](/blog/hllm_reproduction) to gener
 3. **The semantic ID collision rate is too high.**
    Different items with identical code tuples make decoding ambiguous. Increase the codebook sizes in `num_emb_list`, add quantization stages, or use nonzero `sk_epsilons` for Sinkhorn optimal-transport balancing at the final RQ-VAE stage. Append a distinguishing suffix index to resolve collisions.
 4. **Training from scratch with AdamW converges very slowly or stalls near popularity baselines.**
-   Hugging Face `T5Config` defaults to `initializer_factor=1.0`, which initializes `shared.weight` with `std = 1.0` while attention projections `q.weight` start at `std = 1 / sqrt(d_model * d_kv) ≈ 0.011` (~90× smaller, tailored for T5X's RMS-scaled **Adafactor**). Under global-LR **AdamW**, small learning rates cannot move `std = 1.0` token embeddings while larger learning rates saturate attention. Setting `T5Config(initializer_factor=0.1)` (already the default in the offline example scripts and `benchmarks/full_runs/movielens_sequence/tiger.py`) resolves this mismatch:
+   In this single-seed MovieLens-1M experiment, `initializer_factor=0.1` combined with `AdamW(lr=3e-3)` yielded higher Hit@10 and NDCG@10. The learning rate also changed, and the last run used a different batch size and GPU. These results cannot isolate the effect of initialization. Both offline examples and `benchmarks/full_runs/_sequence/tiger.py` use `initializer_factor=0.1` for training from scratch.
 
-| Paper-aligned TIGER on MovieLens-1M (seed 2022, 10 epochs) | Batch size | Test Hit@5 | Test Hit@10 | Test NDCG@10 |
+| TIGER configurations on MovieLens-1M (seed 2022, 10 epochs) | Batch size | Test Hit@5 | Test Hit@10 | Test NDCG@10 |
 | :--- | ---: | ---: | ---: | ---: |
 | `initializer_factor=1.0`, `lr=5e-3` (Colab L4) | 512 | 5.02% | 8.28% | 0.04230 |
 | `initializer_factor=1.0`, `lr=1e-2` (Colab L4) | 512 | 4.04% | 6.99% | 0.03480 |
 | `initializer_factor=0.1`, `lr=3e-3` (Colab L4) | 512 | 15.91% | 23.31% | 0.13120 |
-| `initializer_factor=0.1`, `lr=3e-3` (Colab T4, current default) | 256 | **16.84%** | **24.07%** | **0.13835** |
+| `initializer_factor=0.1`, `lr=3e-3` (Colab T4, benchmark settings) | 256 | **16.84%** | **24.07%** | **0.13835** |
 
-   See [Benchmarks](/tools/benchmark#_6-movielens-1m-sequential-and-generative-recommendation) for the full 3-seed comparison against `SASRec`, `HSTU`, `HLLM`, and `HLLM-1B`.
+   See [Benchmarks](/tools/benchmark#_6-movielens-1m-sequential-and-generative-recommendation) for the full 3-seed comparison against `SASRec`, `HSTU`, `HLLM-Cached`, and end-to-end `HLLM`.

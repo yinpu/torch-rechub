@@ -8,7 +8,7 @@ sidebar: {"label": "HLLM Reproduction"}
 
 **HLLM (Hierarchical Large Language Model for Recommendation)** connects text semantics with personalized interaction sequences. An **item LLM** encodes titles, categories, descriptions, and other text into dense content representations. A **user LLM or sequence encoder** reads the representations of items in the user's history to predict the next interaction.
 
-Torch-RecHub supports both **two-stage cached-embedding training** (pre-extract item text representations offline and train a lightweight causal user Transformer, with optional fine-tuning of the semantic-initialized item table via `freeze_item_embeddings=False`) and **end-to-end hierarchical dual-LLM fine-tuning** (`HLLMModel.from_backbones` + `HLLMTrainer`). The guide below walks through the lightweight two-stage workflow first and concludes with MovieLens-1M ablations and the end-to-end `HLLM-1B` setup.
+Torch-RecHub supports both **two-stage cached-embedding training** (pre-extract item text representations offline and train a lightweight causal user Transformer, with optional fine-tuning of the semantic-initialized item table via `freeze_item_embeddings=False`) and **end-to-end hierarchical dual-LLM fine-tuning** (`HLLMModel.from_backbones` + `HLLMTrainer`). The guide below walks through the lightweight two-stage workflow first and concludes with MovieLens-1M ablations and the end-to-end hierarchical `HLLM` setup.
 
 ---
 
@@ -141,16 +141,16 @@ uv run --extra generative python examples/generative/run_hllm_amazon_books.py \
 
 ---
 
-## 5. GPU memory, ablations, and end-to-end HLLM-1B [#_5-gpu-memory-and-scope-of-the-reproduction]
+## 5. GPU memory, ablations, and end-to-end hierarchical HLLM [#_5-gpu-memory-and-scope-of-the-reproduction]
 
-- **GPU memory.** Full-vocabulary scoring (`nce` or `cross_entropy`) materializes a `[B, L, V]` tensor. With a large vocabulary, switch to `--loss_type sampled_softmax` and use `--d_model` to project the original 2048- or 4096-dimensional text vectors to a smaller dimension before the user Transformer. Enabling `--amp` and `--accumulation_steps` makes training practical on a single 16 GB consumer GPU.
+- **GPU memory.** Full-vocabulary scoring (`nce` or `cross_entropy`) materializes a `[B, L, V]` tensor. With a large vocabulary, switch to `--loss_type sampled_softmax` and use `--d_model` to project the original 2048- or 4096-dimensional text vectors to a smaller dimension before the user Transformer. Enabling `--amp` and `--accumulation_steps` can reduce peak memory usage.
 - **Frozen vs. trainable semantic item embeddings on short metadata.** On MovieLens-1M (where metadata contains only movie titles and genres), keeping 384-dim MiniLM item vectors frozen behind a 32-dim projection limits collaborative capacity. Controlled single-seed (`2022`) ablations on the shared MovieLens-1M benchmark split show:
 
 | Configuration | Epoch 10 val Hit@10 | Epoch 10 val NDCG@10 | Epoch 40 test Hit@10 |
 | :--- | ---: | ---: | ---: |
-| 32-dim, frozen item embeddings (previous default) | 13.43% | 0.06908 | 16.31% |
+| 32-dim, frozen item embeddings (model default) | 13.43% | 0.06908 | 16.31% |
 | 128-dim, frozen item embeddings | 18.92% | 0.10083 | 23.34% |
 | 32-dim, trainable semantic-initialized embeddings (`freeze_item_embeddings=False`) | **25.56%** | **0.13703** | **27.85%** |
 
-  Pass `--trainable_item_embeddings` (`freeze_item_embeddings=False`) in cached mode when collaborative signals dominate short item text. Across three seeds (`2022 / 2023 / 2024`, 10 epochs), this raises cached `HLLM` test `Hit@10` from `12.73%` to `24.23%` (`NDCG@10` `0.06476` → `0.13571`).
-- **End-to-end dual-LLM fine-tuning (`HLLM-1B`).** Jointly fine-tuning two `TinyLlama-1.1B-intermediate-step-1431k-3T` towers via `HLLMModel.from_backbones` and `HLLMTrainer` reaches `26.19% Hit@10 / 0.14513 NDCG@10 / 0.93121 GAUC` in 5 epochs on the same MovieLens-1M split. See the full comparison table and reproduction commands (including `--offload-optimizer` and `torchrun` multi-GPU usage) in [Benchmarks](/tools/benchmark#_6-movielens-1m-sequential-and-generative-recommendation).
+  The cached-mode example scripts accept `--trainable_item_embeddings` (`freeze_item_embeddings=False`). Across three seeds (`2022 / 2023 / 2024`, 10 epochs), this raises `HLLM-Cached` test `Hit@10` from `12.73%` to `24.23%` (`NDCG@10` `0.06476` → `0.13571`).
+- **End-to-end dual-LLM fine-tuning (`HLLM`).** Jointly fine-tuning two `TinyLlama-1.1B-intermediate-step-1431k-3T` towers via `HLLMModel.from_backbones` and `HLLMTrainer` reaches `26.19% Hit@10 / 0.14513 NDCG@10 / 0.93121 GAUC` in 5 epochs on the same MovieLens-1M split (seed 2022). See the full comparison table and reproduction commands (including `--offload-optimizer` and `torchrun` multi-GPU usage) in [Benchmarks](/tools/benchmark#_6-movielens-1m-sequential-and-generative-recommendation).

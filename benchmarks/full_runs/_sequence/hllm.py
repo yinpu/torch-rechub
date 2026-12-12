@@ -1,7 +1,5 @@
-"""Train both TinyLlama towers on the MovieLens-1M sequence benchmark."""
+"""Train end-to-end hierarchical HLLM (dual causal LLM towers) on a chronological sequence split."""
 
-import argparse
-import hashlib
 import math
 import tempfile
 import time
@@ -14,16 +12,15 @@ import torch.distributed as dist
 import yaml
 from transformers import AutoTokenizer, LlamaModel, get_cosine_schedule_with_warmup
 
-from benchmarks.full_runs._distributed import benchmark_device, create_output_directory, is_primary, supports_bf16, world_size
-from benchmarks.full_runs.movielens import SEED, _rank_catalog, _ranking_metrics
-from benchmarks.full_runs.movielens_sequence import HISTORY_FEATURE
+from benchmarks.full_runs._distributed import is_primary, world_size
+from benchmarks.full_runs._sequence.artifacts import sha256
+from benchmarks.full_runs._sequence.evaluation import rank_catalog, ranking_metrics
 from torch_rechub.models.generative import HLLMModel
 from torch_rechub.trainers import HLLMTrainer
 
-MODEL_NAME = "HLLM-1B"
+MODEL_NAME = "HLLM"
 BASE_MODEL = "TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T"
 BASE_REVISION = "59f6f375b26bde864a6ca194a9a3044570490064"
-ITEM_PROMPT = "Compress the following sentence into embedding: "
 TEXT_LENGTH = 256
 LEARNING_RATE = 1e-4
 WEIGHT_DECAY = 0.01
@@ -31,12 +28,12 @@ WARMUP = 0.10
 
 
 @dataclass(frozen=True)
-class HLLM1BConfig:
-    """Training and input settings for one HLLM-1B trial."""
+class HLLMConfig:
+    """Training and input settings for one end-to-end HLLM trial."""
 
-    movies: Path
+    metadata: Path
     checkpoint: Path | None = None
-    seed: int = SEED
+    seed: int = 2022
     epochs: int = 5
     batch_size: int = 128
     micro_batch_size: int = 8
@@ -51,27 +48,20 @@ class HLLM1BConfig:
             value = getattr(self, name)
             if type(value) is not int or value < 1:
                 raise ValueError(f"{name} must be a positive integer")
-        if not self.movies.is_file():
-            raise ValueError(f"Movie metadata file not found: {self.movies}")
+        if not self.metadata.is_file():
+            raise ValueError(f"Item metadata file not found: {self.metadata}")
 
 
-def _movie_tokens(path, movie_ids, tokenizer):
-    metadata = {}
-    with path.open(encoding="latin-1") as source:
-        for line in source:
-            movie, title, genres = line.rstrip("\r\n").split("::")
-            metadata[int(movie)] = f"{ITEM_PROMPT}title: {title}genres: {genres}"
-    missing = set(movie_ids).difference(metadata)
-    if missing:
-        raise ValueError(f"Movie metadata is missing {len(missing)} IDs, including {min(missing)}.")
-    tokens = tokenizer([metadata[movie] for movie in movie_ids], truncation=True, max_length=TEXT_LENGTH)["input_ids"]
+def item_tokens(texts, tokenizer):
+    """Build a left-padded token table with row zero reserved for padding."""
+    tokens = tokenizer(texts, truncation=True, max_length=TEXT_LENGTH)["input_ids"]
     pad = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
     width = max(map(len, tokens))
     input_ids = torch.full((len(tokens) + 1, width), pad, dtype=torch.long)
     mask = torch.zeros_like(input_ids, dtype=torch.bool)
-    for movie, token_ids in enumerate(tokens, start=1):
-        input_ids[movie, -len(token_ids):] = torch.as_tensor(token_ids)
-        mask[movie, -len(token_ids):] = True
+    for item, token_ids in enumerate(tokens, start=1):
+        input_ids[item, -len(token_ids):] = torch.as_tensor(token_ids)
+        mask[item, -len(token_ids):] = True
     return input_ids, mask
 
 
@@ -82,8 +72,6 @@ def _load_model(checkpoint, revision, device, offload, gradient_checkpointing):
     if gradient_checkpointing:
         for decoder in (item, user):
             decoder.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
-    if item.config.attention_dropout or user.config.attention_dropout:
-        raise ValueError("This runner requires dropout-free TinyLlama decoders for exact item re-encoding.")
     return HLLMModel.from_backbones(item, user, max_text_length=TEXT_LENGTH)
 
 
@@ -91,22 +79,22 @@ def _load_model(checkpoint, revision, device, offload, gradient_checkpointing):
 def _evaluate(trainer, data, rows, seen, batch_size):
     model, device = trainer.model, trainer.device
     model.eval()
-    movie_ids = torch.arange(1, data.n_items + 1, device=device)
-    vectors = trainer.item_vectors(movie_ids)
+    item_ids = torch.arange(1, data.n_items + 1, device=device)
+    vectors = trainer.item_vectors(item_ids)
     catalog = vectors[1:]
     ranks, aucs = [], []
     for start in range(0, len(rows), batch_size):
         end = start + batch_size
         features = data.features(torch.as_tensor(rows[start:end], device=device))
-        history = features[HISTORY_FEATURE]
+        history = features[data.history_feature]
         history = history[:, -history.count_nonzero(dim=1).max().item():]
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=trainer.mixed_precision):
             states = model.encode_users(vectors[history], history.ne(0))[:, -1]
         scores = model.score_items(states, item_vectors=catalog)
-        rank, auc = _rank_catalog(scores, features["movie_id"], movie_ids, seen[start:end])
+        rank, auc = rank_catalog(scores, features[data.item_feature], item_ids, seen[start:end])
         ranks.append(rank)
         aucs.append(auc)
-    return _ranking_metrics(ranks, aucs)
+    return ranking_metrics(ranks, aucs)
 
 
 def _train(config, trainer, data, training, protocol, directory):
@@ -126,7 +114,7 @@ def _train(config, trainer, data, training, protocol, directory):
         temporary.replace(path)
 
     if primary:
-        print(f"{MODEL_NAME}: {data.n_users:,} users, {data.n_items:,} movies, {len(data.train):,} training targets, {total_steps} optimizer steps", flush=True)
+        print(f"{MODEL_NAME}: {data.n_users:,} users, {data.n_items:,} items, {len(data.train):,} training targets, {total_steps} optimizer steps", flush=True)
         record()
     for epoch in range(1, config.epochs + 1):
         model.train()
@@ -179,8 +167,8 @@ def _train(config, trainer, data, training, protocol, directory):
     return metrics
 
 
-def run_trial(data, training, directory, config, split_sha256, mixed_precision):
-    """Run one seed on the shared MovieLens split and return the benchmark trial."""
+def run_trial(data, training, directory, config, split_sha256, mixed_precision, text_loader):
+    """Run one seed on a shared sequence split and return the benchmark trial."""
     if config.offload_optimizer and not mixed_precision:
         raise ValueError("--offload-optimizer requires a CUDA device that supports BF16.")
     directory.mkdir(parents=True, exist_ok=True)
@@ -188,7 +176,8 @@ def run_trial(data, training, directory, config, split_sha256, mixed_precision):
     checkpoint = config.checkpoint or BASE_MODEL
     revision = None if config.checkpoint else BASE_REVISION
     tokenizer = AutoTokenizer.from_pretrained(checkpoint, revision=revision)
-    item_input_ids, item_attention_mask = _movie_tokens(config.movies, data.movie_ids, tokenizer)
+    texts, missing = text_loader(config.metadata, data.item_ids)
+    item_input_ids, item_attention_mask = item_tokens(texts, tokenizer)
     model = _load_model(checkpoint, revision, data.item.device, config.offload_optimizer, config.gradient_checkpointing)
     protocol = {
         "model": MODEL_NAME,
@@ -198,7 +187,9 @@ def run_trial(data, training, directory, config, split_sha256, mixed_precision):
         "hidden_size": model.item_llm.config.hidden_size,
         "layers_per_tower": model.item_llm.config.num_hidden_layers,
         "split_sha256": split_sha256,
-        "movies_sha256": hashlib.sha256(config.movies.read_bytes()).hexdigest(),
+        "metadata_sha256": sha256(config.metadata),
+        "missing_metadata_items": missing,
+        "precision": "bf16 autocast" if mixed_precision else "float32",
         "training_sampling": "user_sequence",
         "train_targets": len(data.train),
         "validation_targets": len(data.valid),
@@ -239,54 +230,3 @@ def run_trial(data, training, directory, config, split_sha256, mixed_precision):
     if metrics is None:
         return None
     return {"seed": config.seed, "parameters": sum(p.numel() for p in model.parameters()), "best_epoch": protocol["best_epoch"], "history": protocol["epochs"], "test": metrics}
-
-
-def main():
-    """Run HLLM-1B with the standalone command and its detailed controls."""
-    from benchmarks.full import _write_report
-    from benchmarks.full_runs.movielens import _Interactions
-    from benchmarks.full_runs.movielens_sequence import HISTORY, _training_sequences
-    from benchmarks.runner import collect_run_metadata
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--data", type=Path, required=True, help="Existing benchmark interactions.csv or original ratings.dat.")
-    parser.add_argument("--movies", type=Path, required=True, help="MovieLens-1M movies.dat.")
-    parser.add_argument("--output", type=Path, required=True, help="New output directory.")
-    parser.add_argument("--checkpoint", type=Path, help="Local TinyLlama checkpoint. Defaults to the pinned TinyLlama 3T checkpoint.")
-    parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--seed", type=int, default=HLLM1BConfig.seed)
-    parser.add_argument("--epochs", type=int, default=HLLM1BConfig.epochs)
-    parser.add_argument("--batch-size", type=int, default=HLLM1BConfig.batch_size)
-    parser.add_argument("--micro-batch-size", type=int, default=HLLM1BConfig.micro_batch_size)
-    parser.add_argument("--item-batch-size", type=int, default=HLLM1BConfig.item_batch_size)
-    parser.add_argument("--eval-batch-size", type=int, default=HLLM1BConfig.eval_batch_size)
-    parser.add_argument("--negatives", type=int, default=HLLM1BConfig.negatives)
-    parser.add_argument("--offload-optimizer", action="store_true", help="Use BF16 CUDA parameters and FP32 CPU AdamW with a file-backed second moment.")
-    parser.add_argument("--gradient-checkpointing", action=argparse.BooleanOptionalAction, default=HLLM1BConfig.gradient_checkpointing)
-    options = vars(parser.parse_args())
-    data_path = options.pop("data")
-    output = options.pop("output")
-    device_name = options.pop("device")
-    try:
-        config = HLLM1BConfig(**options)
-    except ValueError as exc:
-        parser.error(str(exc))
-    with benchmark_device(device_name) as device:
-        try:
-            create_output_directory(output, exist_ok=False)
-        except FileExistsError as exc:
-            parser.error(str(exc))
-        primary = is_primary()
-        metadata = collect_run_metadata() if primary else None
-        split = output / "interactions.csv" if primary else None
-        data = _Interactions(data_path, device, split_path=split, history=HISTORY, user_sequence=True)
-        split_hash = hashlib.sha256(split.read_bytes()).hexdigest() if split is not None else None
-        trial = run_trial(data, _training_sequences(data), output, config, split_hash, supports_bf16(device))
-        if primary:
-            metadata["epochs"] = config.epochs
-            metadata["world_size"] = world_size()
-            _write_report(output, {"dataset": "movielens_sequence", "path": str(data_path), "device": str(device), "run": metadata, "metrics": {MODEL_NAME: trial["test"]}})
-
-
-if __name__ == "__main__":
-    main()

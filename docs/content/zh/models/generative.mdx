@@ -79,7 +79,7 @@ logits = model(seq_tokens, time_diffs)     # 输出形状: [4, 50, 5000]
 **HLLM（Hierarchical Large Language Model for Recommendation）** 利用预训练大语言模型理解物品富文本信息（如电影片名与题材、图书标题与简介）。`HLLMModel` 在同一个模型类中统一支持两种训练范式：
 
 1. **离线缓存表征模式（单卡轻量基线）**：加载离线提取的物品向量矩阵 `item_embeddings`（`[vocab_size, d_item]`），配合 `SeqTrainer` 训练用户侧因果 Transformer。设置 `freeze_item_embeddings=False` 可将文本语义初始化的物品向量与用户编码器联合微调（当电影标题/题材等短文本需融合协同过滤信号时尤为关键）。
-2. **端到端层次化 LLM 模式（论文原版 HLLM）**：通过 `HLLMModel.from_backbones(item_llm, user_llm)` 传入两个独立的因果语言模型（如 TinyLlama-1.1B）。Item LLM 在物品文本末尾追加可学习的 `item_token` 提取物品表征，User LLM 通过 `inputs_embeds` 编码历史表征序列，并由 `HLLMTrainer` 完成端到端联合微调（支持 BF16 混合精度、物品重编码显存控制、CPU AdamW 卸载与 `torchrun` 多卡训练）。
+2. **端到端层次化 LLM 模式（采用论文中的双塔架构）**：通过 `HLLMModel.from_backbones(item_llm, user_llm)` 传入两个独立的因果语言模型（如 TinyLlama-1.1B）。Item LLM 在物品文本末尾追加可学习的 `item_token` 提取物品表征，User LLM 通过 `inputs_embeds` 编码历史表征序列，并由 `HLLMTrainer` 完成端到端联合微调（支持 BF16 混合精度、物品重编码显存控制、CPU AdamW 卸载与 `torchrun` 多卡训练）。
 
 :::warning[词表索引与矩阵行号对齐铁律]
 `item_embeddings` 矩阵的形状必须为 `[vocab_size, d_item]`，其中第 `0` 行对应 Padding 零向量，**第 `i` 行必须严格对应序列词表中编号为 `i` 的物品文本向量**。若行号与 `seq_tokens` 的编码字典错位，张量形状虽不会报错，但模型读取到的物品语义将完全错乱。
@@ -118,21 +118,46 @@ logits = model(seq_tokens, time_diffs)  # 输出形状: [16, 50, vocab_size]
 | `n_heads` / `n_layers` | `int` | 因果 Transformer 头数 / 层数 | `8` / `4` |
 | `max_seq_len` | `int` | 最大支持序列长度 | `256` |
 | `use_rel_pos_bias` / `use_time_embedding` | `bool` | 是否启用相对位置注意力偏置 / 输入时间差 Embedding | `True` / `True` |
+| `user_model` | `nn.Module` | 缓存模式下可选传入的预训练因果 LLM 底座（需支持 `inputs_embeds`） | `None` |
 | `freeze_item_embeddings` | `bool` | 缓存模式下冻结 `item_embeddings`（`True`）或将其作为语义初始化的可训练 `nn.Parameter` 联合微调（`False`） | `True` |
+| `learn_temperature` | `bool` | 缓存模式下是否学习限制在 `[1, 100]` 内的缩放因子 `exp(logit_scale)`（层次化模式始终开启） | `False` |
 | `item_llm` / `user_llm` | `nn.Module` | 端到端层次化模式下的独立 Item LLM / User LLM 底座（推荐使用 `HLLMModel.from_backbones(item_llm, user_llm)`） | `None` |
 | `max_text_length` | `int` | 端到端层次化模式下物品文本的最大 Token 长度 | `256` |
+| `negative_threshold` | `float` | `sampled_loss` 中屏蔽假负例的余弦相似度阈值 | `0.99` |
 | `temperature` | `float` | 归一化余弦相似度除数温度 $$\tau$$（启用可学习温度时用于初始化 `logit_scale = log(1 / temperature)`） | `0.07` |
 
+### 端到端训练一步
+
+安装 `generative` 依赖后，下面的示例可在 CPU 上直接运行。它使用两个随机初始化的小型 Llama 验证数据格式和一次参数更新。正式实验的预训练权重与命令见 [Benchmark](/zh/tools/benchmark)。
+
 ```python
-from transformers import LlamaModel
+import torch
+from transformers import LlamaConfig, LlamaModel
 from torch_rechub.models.generative import HLLMModel
 from torch_rechub.trainers import HLLMTrainer
 
-# 端到端层次化 HLLM（论文原版范式）
-item_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
-user_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
-model = HLLMModel.from_backbones(item_llm, user_llm, max_text_length=256)
+torch.manual_seed(42)
+config = LlamaConfig(
+    vocab_size=32, hidden_size=16, intermediate_size=32,
+    num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+)
+model = HLLMModel.from_backbones(LlamaModel(config), LlamaModel(config), max_text_length=3)
+item_input_ids = torch.tensor([[0, 0, 0], [0, 1, 4], [0, 1, 5], [1, 8, 6], [1, 9, 7]])
+histories = torch.tensor([[0, 1, 2], [2, 3, 1]])
+labels = torch.tensor([[0, 2, 3], [3, 1, 4]])
+negatives = torch.tensor([1, 2, 4])
+
+model.train()
+with HLLMTrainer(model, item_input_ids, item_input_ids.ne(0),
+                 item_batch_size=2, micro_batch_size=1) as trainer:
+    loss_sum, target_count = trainer.train_step(histories, labels, negatives)
+    print(loss_sum / target_count)
+    model.eval()
+    catalog = trainer.item_vectors(torch.arange(1, 5))
+    assert catalog.shape == (5, 16)
 ```
+
+`HLLMTrainer` 接收左填充的全库文本表，第 0 行预留给 PAD。历史、标签和负例使用从 1 开始的物品编号，标签 0 跳过损失计算。直接调用 `model.compute_loss` 时要去掉文本表及掩码的第 0 行，模型会在编码后补上该行。多卡输入约定见[训练与评估](/zh/core/evaluation)。
 
 **论文**：Chen, Junyi, et al. *"HLLM: Enhancing Sequential Recommendations via Hierarchical Large Language Models for Item and User Modeling."* arXiv:2409.12740 (2024).
 

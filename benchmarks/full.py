@@ -12,7 +12,8 @@ CONFIG = Path(__file__).parent / "configs" / "full.yaml"
 # yapf: disable
 SUPPORTED_MODELS = {
     "movielens": ("YoutubeDNN", "MIND", "ComirecDR", "ComirecSA", "DSSM", "GRU4Rec", "NARM", "STAMP", "SASRec", "SINE"),
-    "movielens_sequence": ("SASRec", "HSTU", "HLLM", "TIGER", "HLLM-1B"),
+    "movielens_sequence": ("SASRec", "HSTU", "HLLM-Cached", "TIGER", "HLLM"),
+    "amazon_beauty_sequence": ("SASRec", "HSTU", "HLLM-Cached", "TIGER", "HLLM"),
     "criteo": ("WideDeep", "DeepFM", "DCN"),
     "avazu": ("WideDeep", "DeepFM", "DCN"),
     "amazon": ("DIN",),
@@ -104,7 +105,7 @@ def main(argv=None):
     from benchmarks.runner import collect_run_metadata
 
     if distributed_requested() and not distributed_allowed:
-        parser.error("torchrun requires a distributed-capable single-model run (e.g. movielens_sequence --models HLLM-1B).")
+        parser.error("torchrun requires a distributed-capable single-model run (e.g. movielens_sequence --models HLLM).")
     output = args.output or Path("benchmark_results") / "full" / output_name
     with benchmark_device(args.device) as device:
         try:

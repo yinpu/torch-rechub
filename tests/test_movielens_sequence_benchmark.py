@@ -4,8 +4,9 @@ import pandas as pd
 import pytest
 import torch
 
-from benchmarks.full_runs.movielens import _Interactions, _rank_catalog
-from benchmarks.full_runs.movielens_sequence import _training_sequences
+from benchmarks.full_runs._sequence.data import training_sequences
+from benchmarks.full_runs._sequence.evaluation import rank_catalog
+from benchmarks.full_runs.movielens import _Interactions
 
 
 def test_saved_split_reconstructs_the_same_histories_and_targets(tmp_path):
@@ -37,7 +38,7 @@ def test_catalog_ranking_filters_all_seen_but_keeps_a_repeated_target(tmp_path):
     target = features["movie_id"]
     scores = torch.tensor([[0.9, 0.4, 0.8, 0.3]])
 
-    ranks, aucs = _rank_catalog(scores, target, torch.arange(1, 5), data.test_seen[:1])
+    ranks, aucs = rank_catalog(scores, target, torch.arange(1, 5), data.test_seen[:1])
 
     assert 1 not in features["hist_movie_id"]
     assert ranks.tolist() == [1]
@@ -51,7 +52,7 @@ def test_user_sequence_supervises_only_the_truncated_training_window(tmp_path):
     split = tmp_path / "interactions.csv"
     data = _Interactions(source, "cpu", split_path=split, history=3, user_sequence=True)
 
-    histories, labels = _training_sequences(data)
+    histories, labels = training_sequences(data)
 
     assert histories.tolist() == [[3, 4, 5], [0, 0, 1]]
     assert labels.tolist() == [[4, 5, 6], [0, 0, 2]]
@@ -76,7 +77,7 @@ def test_tiger_beam_ranks_only_eligible_catalog_items(tmp_path):
     pytest.importorskip("transformers")
     from transformers import T5Config
 
-    from benchmarks.full_runs.movielens_sequence.tiger import TigerTrial
+    from benchmarks.full_runs._sequence.tiger import TigerTrial
     from torch_rechub.models.generative.tiger import TIGERModel
 
     source = tmp_path / "ratings.dat"
@@ -103,7 +104,7 @@ def test_tiger_beam_ranks_only_eligible_catalog_items(tmp_path):
 
 def test_tiger_tokenize_history_right_pads_and_prepends_user_token(tmp_path):
     pytest.importorskip("transformers")
-    from benchmarks.full_runs.movielens_sequence.tiger import TigerTrial
+    from benchmarks.full_runs._sequence.tiger import TigerTrial
 
     source = tmp_path / "ratings.dat"
     source.write_text("10::1::4::1\n10::2::4::2\n10::3::4::3\n10::4::4::4\n", encoding="utf-8")
@@ -138,19 +139,19 @@ def test_movielens_sequence_resolve_cli_options(tmp_path):
     assert exist_ok is True
     assert distributed_allowed is False
 
-    with pytest.raises(ValueError, match="require --models HLLM-1B"):
+    with pytest.raises(ValueError, match="require --models HLLM"):
         resolve_cli_options(["SASRec"], {}, SimpleNamespace(item_artifacts=None, movies=movies, checkpoint=None, offload_optimizer=False, epochs=None), 10)
 
     with pytest.raises(ValueError, match="requires --movies"):
-        resolve_cli_options(["HLLM-1B"], {}, base_args, 10)
+        resolve_cli_options(["HLLM"], {}, base_args, 10)
 
     pytest.importorskip("transformers")
     hllm_args = SimpleNamespace(item_artifacts=None, movies=movies, checkpoint=None, offload_optimizer=True, epochs=None)
-    options, report_epochs, output_name, exist_ok, distributed_allowed = resolve_cli_options(["HLLM-1B"], {"hllm_1b_epochs": 5}, hllm_args, 10)
-    assert options["hllm_1b"].epochs == 5
-    assert options["hllm_1b"].offload_optimizer is True
+    options, report_epochs, output_name, exist_ok, distributed_allowed = resolve_cli_options(["HLLM"], {"hllm_epochs": 5}, hllm_args, 10)
+    assert options["hllm"].epochs == 5
+    assert options["hllm"].offload_optimizer is True
     assert report_epochs == 5
-    assert output_name == "movielens_sequence_hllm_1b"
+    assert output_name == "movielens_sequence_hllm"
     assert exist_ok is False
     assert distributed_allowed is True
 
@@ -161,7 +162,7 @@ def test_full_cli_registers_dataset_specific_options_only_for_movielens_sequence
     from benchmarks.full import _peek_dataset
     from benchmarks.full_runs.movielens_sequence import add_cli_arguments
 
-    assert _peek_dataset(["movielens_sequence", "--models", "HLLM-1B", "--movies", "m.dat"]) == "movielens_sequence"
+    assert _peek_dataset(["movielens_sequence", "--models", "HLLM", "--movies", "m.dat"]) == "movielens_sequence"
     assert _peek_dataset(["--device", "cpu", "criteo"]) == "criteo"
     assert _peek_dataset(["--help"]) is None
 
@@ -170,3 +171,87 @@ def test_full_cli_registers_dataset_specific_options_only_for_movielens_sequence
     parsed = parser.parse_args(["--movies", "movies.dat", "--offload-optimizer"])
     assert parsed.movies.name == "movies.dat"
     assert parsed.offload_optimizer is True
+
+
+def test_movie_artifacts_follow_sorted_catalog_and_reference_recipe(tmp_path, monkeypatch):
+    import json
+    import sys
+
+    import yaml
+
+    from benchmarks.full_runs._sequence import artifacts
+    from benchmarks.full_runs.movielens_sequence import BENCHMARK
+    from benchmarks.full_runs.movielens_sequence.artifacts import main
+
+    ratings = tmp_path / "ratings.dat"
+    movies = tmp_path / "movies.dat"
+    ratings.write_text("1::30::5::1\n1::10::4::2\n1::20::5::3\n1::40::4::4\n2::50::1::1\n")
+    movies.write_text("20::Two::B\n10::Un été::A\n40::Four::D\n30::Three::C\n", encoding="latin-1")
+    vectors = torch.cat((torch.zeros(1, 4), torch.eye(4)))
+
+    def encode(texts, device, model_name, batch_size, revision):
+        assert texts == ["title: Un étégenres: A", "title: Twogenres: B", "title: Threegenres: C", "title: Fourgenres: D"]
+        assert batch_size == 64 and revision == "1110a243fdf4706b3f48f1d95db1a4f5529b4d41"
+        return vectors
+
+    def quantize(embeddings, output, device, **kwargs):
+        assert kwargs["seed"] == 42 and kwargs["eval_step"] == 10
+        assert kwargs["include_padding"] and kwargs["input_scale"] == 2
+        assert kwargs["sk_epsilons"] == (0.003,) * 3
+        return {str(i): [f"<a_{i}>"] for i in range(1, 5)}, {}
+
+    monkeypatch.setattr(artifacts, "encode_texts", encode)
+    monkeypatch.setattr(artifacts, "build_semantic_ids", quantize)
+    monkeypatch.setattr(sys, "argv", ["artifacts", "--data", str(ratings), "--movies", str(movies), "--output", str(tmp_path), "--device", "cpu"])
+    main()
+    dataset = BENCHMARK.dataset(ratings, "cpu")
+    loaded, codes, files = artifacts.read_item_artifacts(tmp_path, dataset, ["HLLM-Cached", "TIGER"])
+    torch.testing.assert_close(loaded, vectors)
+    assert json.loads((tmp_path / "movie_id_map.json").read_text()) == {"10": 1, "20": 2, "30": 3, "40": 4}
+    assert set(codes) == {"1", "2", "3", "4"}
+    protocol = yaml.safe_load((tmp_path / "artifacts_protocol.yaml").read_text())
+    assert protocol["files"]["semantic_ids.json"] == files["semantic_ids"]["sha256"]
+    movies.write_text("10::Only::A\n")
+    with pytest.raises(ValueError, match="missing 3 IDs"):
+        main()
+
+
+@pytest.mark.parametrize("dataset", ["movielens_sequence", "amazon_beauty_sequence"])
+def test_hierarchical_sequence_cli_with_local_llama(tmp_path, dataset):
+    pytest.importorskip("accelerate")
+    pytest.importorskip("transformers")
+    import yaml
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import LlamaConfig, LlamaModel, PreTrainedTokenizerFast
+
+    from benchmarks.full import main
+
+    checkpoint = tmp_path / "llama"
+    model = LlamaModel(LlamaConfig(vocab_size=12, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2))
+    model.save_pretrained(checkpoint)
+    backend = Tokenizer(WordLevel({"<pad>": 0, "<unk>": 1, **{str(i): i + 1 for i in range(1, 7)}}, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>").save_pretrained(checkpoint)
+    events = [(user, (user + step) % 6 + 1, step) for user in (1, 2) for step in range(5)]
+    metadata = tmp_path / "metadata"
+    if dataset == "movielens_sequence":
+        data = tmp_path / "ratings.dat"
+        data.write_text("".join(f"{user}::{item}::5::{step}\n" for user, item, step in events))
+        metadata.write_text("".join(f"{i}::Film {i}::Drama\n" for i in range(1, 7)))
+        flag = "--movies"
+    else:
+        data = tmp_path / "interactions.csv"
+        data.write_text("user_id,item_id,timestamp\n" + "".join(f"U{user},B{item},{step}\n" for user, item, step in events))
+        metadata.write_text("".join(f'{{"asin":"B{i}","title":"Item {i}"}}\n' for i in range(1, 7)))
+        flag = "--meta"
+    output = tmp_path / "results"
+    main([dataset, "--models", "HLLM", "--data", str(data), flag, str(metadata), "--checkpoint", str(checkpoint), "--epochs", "1", "--output", str(output), "--device", "cpu"])
+    protocol = yaml.safe_load((output / "protocol.yaml").read_text())
+    assert protocol["precision_by_model"] == {"HLLM": "float32"}
+    assert protocol["models"]["HLLM"][0]["best_epoch"] == 1
+    trial = yaml.safe_load((output / "HLLM/2022/protocol.yaml").read_text())
+    assert trial["missing_metadata_items"] == 0
+    assert trial["train_targets"] == 4
+    assert trial["test"] == yaml.safe_load((output / "suite.yaml").read_text())["metrics"]["HLLM"]

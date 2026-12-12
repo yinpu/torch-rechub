@@ -1362,9 +1362,9 @@ Forward pass.
 
 HLLM: Hierarchical Large Language Model for Recommendation.
 
-Supports both training regimes of ByteDance HLLM:
+Supports two training regimes:
 
-1. **End-to-end Hierarchical LLM mode** (paper HLLM): Pass separate causal
+1. **End-to-end Hierarchical LLM mode** (dual causal decoders): Pass separate causal
    decoder backbones `item_llm` and `user_llm` (or use `from_backbones`).
    The Item LLM appends a learned `item_token` to tokenized item text to
    extract item embeddings, and the User LLM encodes sequences of those
@@ -1404,7 +1404,7 @@ https://github.com/bytedance/HLLM
   cached-embedding mode.
 - `project_items` (`bool, default=False`): Allow a trainable linear projection from cached `item_embeddings`
   dimension to `d_model` when dimensions differ.
-- `learn_temperature` (`bool, default=False`): Learn a clamped `logit_scale` parameter in `[1, 100]` in cached mode.
+- `learn_temperature` (`bool, default=False`): Learn a score multiplier `exp(logit_scale)` bounded to `[1, 100]` in cached mode.
   Always enabled in end-to-end hierarchical mode.
 - `freeze_item_embeddings` (`bool, default=True`): In cached mode, keep `item_embeddings` frozen as a buffer when `True`,
   or fine-tune them as a trainable `nn.Parameter` initialized from the
@@ -1535,18 +1535,39 @@ get_item_embeddings(self, item_ids = None)
 
 Normalized candidate vectors in cached mode, including the optional projection.
 
+###### `HLLMModel.compute_loss` {#hllmmodel-compute-loss}
+
+```python
+compute_loss(self, item_input_ids, item_attention_mask, histories, targets, negatives)
+```
+
+Encode item text and user histories end to end and return summed sampled NCE loss.
+
+**Parameters**
+
+- `item_input_ids` (`torch.Tensor`): Left-padded real item token IDs of shape `(N_items, T)` (excluding PAD row 0).
+- `item_attention_mask` (`torch.Tensor`): Boolean or binary mask matching `item_input_ids`.
+- `histories` (`torch.Tensor`): Left-padded 1-based item ID histories of shape `(B, L)`.
+- `targets` (`torch.Tensor`): Shifted next-item target IDs of shape `(B, L)` with `0` for PAD.
+- `negatives` (`torch.Tensor`): Shared 1-based negative item IDs of shape `(M,)`.
+
+**Returns**
+
+- `torch.Tensor`: Scalar summed cosine NCE loss over all valid next-item targets.
+
 ###### `HLLMModel.forward` {#hllmmodel-forward}
 
 ```python
-forward(self, *args, **kwargs)
+forward(self, *args, **kwargs) -> torch.Tensor
 ```
 
 Forward pass dispatching by mode.
 
 - Cached mode: `forward(seq_tokens, time_diffs=None)` returns
   full-vocabulary logits `(B, L, vocab_size)`.
-- Hierarchical mode: `forward(item_input_ids, item_attention_mask,
-  histories, targets, negatives)` returns the summed sampled NCE loss.
+- Hierarchical mode: delegates to `compute_loss(item_input_ids,
+  item_attention_mask, histories, targets, negatives)` and returns the
+  summed sampled NCE loss.
 
 #### `hstu` {#hstu}
 
@@ -3660,7 +3681,8 @@ schedules, checkpointing, and full-catalog evaluation loops.
 
 Applies one optimizer update per global batch of next-item targets while
 bounding activation memory by micro-batching user sequences and re-encoding
-unique items in deterministic chunks during backward pass. Supports context
+unique items in chunks during the backward pass. Re-encoding replays
+the PyTorch CPU and local CUDA random states to preserve dropout masks. Supports context
 manager usage (`with HLLMTrainer(...) as trainer:`) to release file-backed
 CPU offload state automatically.
 

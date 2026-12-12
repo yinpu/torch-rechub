@@ -79,7 +79,7 @@ logits = model(seq_tokens, time_diffs)     # Output shape: [4, 50, 5000]
 **HLLM (Hierarchical Large Language Model for Recommendation)** uses a pretrained language model to encode rich item text, such as movie titles and genres or book titles and descriptions. `HLLMModel` supports two unified regimes in a single class:
 
 1. **Cached-embedding mode (single-GPU lightweight baseline)** — Load offline-extracted item vectors `item_embeddings` (`[vocab_size, d_item]`) and train a causal user Transformer with `SeqTrainer`. Set `freeze_item_embeddings=False` to fine-tune the semantic-initialized item vectors jointly with the user encoder (recommended when collaborative signals dominate short item text such as MovieLens titles and genres).
-2. **End-to-end hierarchical LLM mode (paper HLLM)** — Construct with `HLLMModel.from_backbones(item_llm, user_llm)` using two separate causal LLM decoders (for example, TinyLlama-1.1B). The Item LLM appends a learned `item_token` to tokenized item text, and the User LLM encodes sequences of item representations with joint fine-tuning via `HLLMTrainer` (supporting BF16 mixed precision, item re-encoding, CPU AdamW offload, and `torchrun` multi-GPU training).
+2. **End-to-end hierarchical LLM mode (dual causal decoders)** — Construct with `HLLMModel.from_backbones(item_llm, user_llm)` using two separate causal LLM decoders (for example, TinyLlama-1.1B). The Item LLM appends a learned `item_token` to tokenized item text, and the User LLM encodes sequences of item representations with joint fine-tuning via `HLLMTrainer` (supporting BF16 mixed precision, item re-encoding, CPU AdamW offload, and `torchrun` multi-GPU training).
 
 :::warning[Align vocabulary indices with matrix rows]
 `item_embeddings` must have shape `[vocab_size, d_item]`. Row `0` is the zero vector for padding. **Row `i` must contain the text embedding of the item whose sequence vocabulary ID is `i`.** A mismatch with the `seq_tokens` encoding dictionary leaves the tensor shapes valid, but associates the sequence with the wrong items.
@@ -118,21 +118,46 @@ logits = model(seq_tokens, time_diffs)  # Output shape: [16, 50, vocab_size]
 | `n_heads` / `n_layers` | `int` | Number of heads / layers in the causal Transformer | `8` / `4` |
 | `max_seq_len` | `int` | Maximum supported sequence length | `256` |
 | `use_rel_pos_bias` / `use_time_embedding` | `bool` | Enable relative position attention bias / time-difference embeddings at the input | `True` / `True` |
+| `user_model` | `nn.Module` | Optional pretrained causal base model accepting `inputs_embeds` in cached mode | `None` |
 | `freeze_item_embeddings` | `bool` | Keep `item_embeddings` frozen (`True`) or fine-tune them as a trainable `nn.Parameter` initialized from text vectors (`False`) in cached mode | `True` |
+| `learn_temperature` | `bool` | Learn a multiplier `exp(logit_scale)` bounded to `[1, 100]` in cached mode (always enabled in hierarchical mode) | `False` |
 | `item_llm` / `user_llm` | `nn.Module` | Separate causal LLM backbones for end-to-end hierarchical mode (or construct via `HLLMModel.from_backbones(item_llm, user_llm)`) | `None` |
 | `max_text_length` | `int` | Maximum item text token length in end-to-end hierarchical mode | `256` |
+| `negative_threshold` | `float` | Cosine similarity threshold for masking false negatives in `sampled_loss` | `0.99` |
 | `temperature` | `float` | Temperature $$\tau$$ used to divide normalized cosine scores (initial `logit_scale = log(1 / temperature)` when learned) | `0.07` |
 
+### One end-to-end training step
+
+With the `generative` extra installed, this CPU example uses two small, randomly initialized Llama decoders to demonstrate the input format and one optimizer update. See [Benchmarks](/tools/benchmark) for pretrained weights and full runs.
+
 ```python
-from transformers import LlamaModel
+import torch
+from transformers import LlamaConfig, LlamaModel
 from torch_rechub.models.generative import HLLMModel
 from torch_rechub.trainers import HLLMTrainer
 
-# End-to-end hierarchical HLLM (paper regime)
-item_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
-user_llm = LlamaModel.from_pretrained("TinyLlama/TinyLlama-1.1B-intermediate-step-1431k-3T")
-model = HLLMModel.from_backbones(item_llm, user_llm, max_text_length=256)
+torch.manual_seed(42)
+config = LlamaConfig(
+    vocab_size=32, hidden_size=16, intermediate_size=32,
+    num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+)
+model = HLLMModel.from_backbones(LlamaModel(config), LlamaModel(config), max_text_length=3)
+item_input_ids = torch.tensor([[0, 0, 0], [0, 1, 4], [0, 1, 5], [1, 8, 6], [1, 9, 7]])
+histories = torch.tensor([[0, 1, 2], [2, 3, 1]])
+labels = torch.tensor([[0, 2, 3], [3, 1, 4]])
+negatives = torch.tensor([1, 2, 4])
+
+model.train()
+with HLLMTrainer(model, item_input_ids, item_input_ids.ne(0),
+                 item_batch_size=2, micro_batch_size=1) as trainer:
+    loss_sum, target_count = trainer.train_step(histories, labels, negatives)
+    print(loss_sum / target_count)
+    model.eval()
+    catalog = trainer.item_vectors(torch.arange(1, 5))
+    assert catalog.shape == (5, 16)
 ```
+
+`HLLMTrainer` expects a left-padded catalog token table with row 0 reserved for PAD. Histories, labels and negatives use 1-based item IDs. A zero label skips that position. For `model.compute_loss`, omit row 0 from the text and mask tables because the model adds it after encoding. See [Training and evaluation](/core/evaluation) for distributed inputs.
 
 **Paper:** Chen, Junyi, et al. *"HLLM: Enhancing Sequential Recommendations via Hierarchical Large Language Models for Item and User Modeling."* arXiv:2409.12740 (2024).
 

@@ -1,12 +1,10 @@
 """MovieLens next-item retrieval with chronological holdouts and exact catalog ranking."""
 
-from pathlib import Path
-
-import numpy as np
-import pandas as pd
 import torch
-from scipy.sparse import csr_matrix
 
+from benchmarks.full_runs._sequence.data import Interactions
+from benchmarks.full_runs._sequence.evaluation import rank_catalog, ranking_metrics
+from benchmarks.full_runs.movielens_sequence.data import load_movies
 from torch_rechub.basic.features import SequenceFeature, SparseFeature
 from torch_rechub.models.matching import DSSM, MIND, NARM, SINE, STAMP, ComirecDR, ComirecSA, GRU4Rec, SASRec, YoutubeDNN
 from torch_rechub.trainers import MatchTrainer
@@ -17,67 +15,11 @@ BATCH_SIZE = 512
 EMBED_DIM = 16
 
 
-class _Interactions:
-    """Keep one copy of each event and gather its most recent history on demand."""
+class _Interactions(Interactions):
+    """Use all training targets and the original short retrieval window by default."""
 
     def __init__(self, path, device, split_path=None, history=HISTORY, user_sequence=False):
-        path = Path(path)
-        columns = ["user_id", "movie_id", "timestamp"]
-        if path.suffix == ".dat":
-            data = pd.read_csv(path, sep="::", engine="python", names=["user_id", "movie_id", "rating", "timestamp"], usecols=columns)
-        else:
-            data = pd.read_csv(path, usecols=columns)
-        data = data[data.groupby("user_id")["movie_id"].transform("size") >= 4]
-        if data.empty:
-            raise ValueError("Need users with at least four events for training, validation and testing.")
-        data = data.sort_values(["user_id", "timestamp"], kind="stable")
-        user, users = pd.factorize(data.user_id, sort=True)
-        item, items = pd.factorize(data.movie_id, sort=True)
-        self.n_users, self.n_items = len(users), len(items)
-        self.user_ids = users.to_numpy()
-        self.movie_ids = items.to_numpy()
-        sizes = np.bincount(user)
-        end = sizes.cumsum()
-        start = end - sizes
-        rows = np.arange(len(data))
-        self.valid = end - 2
-        self.test = end - 1
-        first_target = start + 1
-        if user_sequence:
-            first_target = np.maximum(first_target, self.valid - history)
-        train_rows = rows[(rows >= first_target[user]) & (rows < self.valid[user])]
-        self.train = torch.as_tensor(train_rows, device=device)
-        if split_path is not None and path != split_path:
-            split = np.full(len(data), "context", dtype="U10")
-            split[train_rows] = "train"
-            split[self.valid] = "validation"
-            split[self.test] = "test"
-            data[columns].assign(split=split).to_csv(split_path, index=False)
-        self.user = torch.as_tensor(user, device=device)
-        self.item = torch.as_tensor(item + 1, device=device)
-        self.start = torch.as_tensor(start, device=device)
-        self.history = history
-        self.offsets = torch.arange(-history, 0, device=device)
-
-        # Evaluation excludes the entire observed prefix, including events outside the encoder window.
-        def seen_before(holdout):
-            prefix = rows < holdout[user]
-            return csr_matrix((np.ones(prefix.sum(), dtype=bool), (user[prefix], item[prefix])), shape=(self.n_users, self.n_items))
-
-        self.valid_seen = seen_before(self.valid)
-        self.test_seen = seen_before(self.test)
-
-    def features(self, rows, right_pad=False):
-        users = self.user[rows]
-        if right_pad:
-            # Packed GRUs and STAMP index the last event as length - 1.
-            first = torch.maximum(rows - self.history, self.start[users])
-            positions = first[:, None] + (self.offsets + self.history)
-            history = self.item[positions.minimum(rows[:, None])].masked_fill(positions >= rows[:, None], 0)
-        else:
-            positions = rows[:, None] + self.offsets
-            history = self.item[positions.clamp_min(0)].masked_fill(positions < self.start[users, None], 0)
-        return {"user_id": users + 1, "hist_movie_id": history, "movie_id": self.item[rows]}
+        super().__init__(load_movies(path), device, item_feature="movie_id", history=history, split_path=split_path if path != split_path else None, user_sequence=user_sequence)
 
     def batches(self, generator, right_pad=False):
         order = torch.randperm(len(self.train), generator=generator).to(self.train.device)
@@ -130,38 +72,12 @@ def _evaluate(model, data, rows, seen, right_pad=False):
                 target_ids = features.pop("movie_id")
                 users = model(features).reshape(len(target_ids), -1, EMBED_DIM)
                 scores = (users @ items.T).amax(dim=1)
-                rank, auc = _rank_catalog(scores, target_ids, movie_ids, seen[begin:end])
+                rank, auc = rank_catalog(scores, target_ids, movie_ids, seen[begin:end])
                 ranks.append(rank)
                 aucs.append(auc)
         finally:
             model.mode = None
-    return _ranking_metrics(ranks, aucs)
-
-
-def _rank_catalog(scores, target_ids, movie_ids, seen):
-    if not torch.isfinite(scores).all():
-        raise ValueError("Found a non-finite catalog score before ranking.")
-    target = target_ids[:, None] - 1
-    positive = scores.gather(1, target)
-    scores.masked_fill_(torch.as_tensor(seen.toarray(), device=scores.device), -torch.inf)
-    scores.scatter_(1, target, positive)  # Retain the target even if it was seen before.
-    ahead = (scores > positive).sum(dim=1)
-    tied = scores == positive
-    # Break top-k ties by ascending movie ID; AUC assigns tied pairs half credit.
-    rank = 1 + ahead + (tied & (movie_ids < target_ids[:, None])).sum(dim=1)
-    negatives = torch.isfinite(scores).sum(dim=1) - 1
-    auc = 1 - (ahead + 0.5 * (tied.sum(dim=1) - 1)) / negatives
-    return rank, auc
-
-
-def _ranking_metrics(ranks, aucs=None):
-    rank = torch.cat(ranks)
-    result = {} if aucs is None else {"GAUC": torch.cat(aucs).nanmean().item()}
-    for k in (5, 10):
-        hit = rank <= k
-        result[f"Recall@{k}"] = result[f"Hit@{k}"] = hit.float().mean().item()
-        result[f"NDCG@{k}"] = (hit / torch.log2(rank + 1)).mean().item()
-    return result
+    return ranking_metrics(ranks, aucs)
 
 
 def run(data, output, models, device, epochs=None):

@@ -1,4 +1,4 @@
-"""TIGER training and catalog-constrained decoding on the shared MovieLens split."""
+"""TIGER training and catalog-constrained decoding on the shared sequence split."""
 
 import hashlib
 import time
@@ -7,14 +7,11 @@ import torch
 from transformers import T5Config, get_cosine_schedule_with_warmup
 from transformers.modeling_outputs import BaseModelOutput
 
-from benchmarks.full_runs.movielens import _ranking_metrics
+from benchmarks.full_runs._sequence.evaluation import ranking_metrics
 from torch_rechub.models.generative.tiger import TIGERModel
 
-# TIGER paper (Rajput et al., NeurIPS 2023) T5 encoder-decoder settings.
-# Hugging Face T5Config defaults to initializer_factor=1.0 (std=1.0 embeddings,
-# tailored for Adafactor's RMS-scaled updates). With AdamW, scaling down
-# initializer_factor to 0.1 prevents embedding noise from stalling early
-# semantic-code composition.
+# T5 dimensions follow TIGER. The initialization and AdamW settings below
+# are the combination used in the reported sequence benchmark.
 TIGER_D_MODEL = 128
 TIGER_D_KV = 64
 TIGER_D_FF = 1024
@@ -34,7 +31,7 @@ BEAM_WIDTH = 20
 
 
 class TigerTrial:
-    """Train and evaluate TIGER on the shared MovieLens-1M sequence split."""
+    """Train and evaluate TIGER on the shared sequence split."""
 
     def __init__(
         self,
@@ -45,6 +42,7 @@ class TigerTrial:
         max_history=TIGER_MAX_HISTORY,
         user_bucket_size=TIGER_USER_BUCKET_SIZE,
         batch_size=TIGER_BATCH_SIZE,
+        eval_batch_size=TIGER_EVAL_BATCH_SIZE,
         learning_rate=TIGER_LEARNING_RATE,
         weight_decay=TIGER_WEIGHT_DECAY,
         beam_width=BEAM_WIDTH,
@@ -54,9 +52,12 @@ class TigerTrial:
         self.max_history = max_history
         self.user_bucket_size = user_bucket_size
         self.batch_size = batch_size
+        self.eval_batch_size = eval_batch_size
         self.learning_rate = learning_rate
         self.weight_decay = weight_decay
         self.beam_width = beam_width
+        self.item_feature = dataset.item_feature
+        self.history_feature = dataset.history_feature
 
         codes = [semantic_ids[str(item)] for item in range(1, dataset.n_items + 1)]
         if any(not isinstance(code, list) or not code or not all(isinstance(token, str) for token in code) for code in codes):
@@ -65,7 +66,7 @@ class TigerTrial:
             raise ValueError("TIGER requires distinct, nonempty semantic IDs of the same length.")
 
         self.code_len = len(codes[0])
-        self.depth = self.code_len + 1  # EOS is scored at the same depth for every movie.
+        self.depth = self.code_len + 1  # EOS is scored at the same depth for every item.
         vocab_tokens = {token for code in codes for token in code}
         if self.user_bucket_size > 0:
             vocab_tokens.update(f"<user_{bucket}>" for bucket in range(self.user_bucket_size))
@@ -199,7 +200,7 @@ class TigerTrial:
         encoder = model.encoder(input_ids=tokens, attention_mask=mask).last_hidden_state
         expanded_encoder = BaseModelOutput(last_hidden_state=encoder.repeat_interleave(beam_width, dim=0))
         expanded_mask = mask.repeat_interleave(beam_width, dim=0)
-        # A prefix is legal for a user if at least one eligible movie extends it.
+        # A prefix is legal for a user if at least one eligible item extends it.
         paths = self.paths.flatten().expand(batch, -1)
         allowed = self.terminal_items.new_zeros((batch, len(self.terminal_items)), dtype=torch.int32)
         allowed.scatter_reduce_(1, paths, eligible.repeat_interleave(self.depth, dim=1).int(), reduce="amax")
@@ -232,19 +233,19 @@ class TigerTrial:
         model.eval()
         ranks = []
         use_amp = amp_dtype is not None
-        for begin in range(0, len(rows), TIGER_EVAL_BATCH_SIZE):
-            end = begin + TIGER_EVAL_BATCH_SIZE
+        for begin in range(0, len(rows), self.eval_batch_size):
+            end = begin + self.eval_batch_size
             row_tensor = torch.as_tensor(rows[begin:end], device=self.device)
             features = self.dataset.features(row_tensor)
-            target = features["movie_id"]
+            target = features[self.item_feature]
             user_indices = self.dataset.user[row_tensor]
             eligible = ~torch.as_tensor(seen[begin:end].toarray(), device=self.device)
             eligible.scatter_(1, target[:, None] - 1, True)
             with torch.autocast(device_type=self.device.type, dtype=amp_dtype, enabled=use_amp):
-                prediction = self._beam(model, features["hist_movie_id"], eligible, user_indices=user_indices)
+                prediction = self._beam(model, features[self.history_feature], eligible, user_indices=user_indices)
             hit = prediction.eq(target[:, None])
             ranks.append((hit.long().argmax(dim=1) + 1).masked_fill(~hit.any(dim=1), self.beam_width + 1))
-        return _ranking_metrics(ranks)
+        return ranking_metrics(ranks)
 
     def run(self, training, directory, epochs, seed, mixed_precision):
         torch.manual_seed(seed)
@@ -270,6 +271,7 @@ class TigerTrial:
         optimizer = torch.optim.AdamW(model.parameters(), lr=self.learning_rate, weight_decay=self.weight_decay)
         scheduler = get_cosine_schedule_with_warmup(optimizer, int(total_steps * TIGER_WARMUP_RATIO), total_steps)
         amp_dtype = torch.bfloat16 if mixed_precision else (torch.float16 if self.device.type == "cuda" else None)
+        self.protocol["precision"] = {torch.bfloat16: "bf16 autocast", torch.float16: "fp16 autocast", None: "float32"}[amp_dtype]
         scaler = torch.amp.GradScaler("cuda", enabled=(amp_dtype == torch.float16))
         generator = torch.Generator().manual_seed(seed)
         directory.mkdir(parents=True, exist_ok=True)

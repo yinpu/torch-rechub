@@ -37,7 +37,7 @@ def test_reencoding_and_cpu_offload_match_direct_training(tmp_path):
     trainer = HLLMTrainer(model, item_ids, item_ids.ne(0), item_batch_size=2, micro_batch_size=1, offload_directory=tmp_path)
 
     loss, count = trainer.backward(histories, labels, negatives)
-    direct_loss = direct(item_ids[1:], item_ids[1:].ne(0), histories, labels, negatives)
+    direct_loss = direct.compute_loss(item_ids[1:], item_ids[1:].ne(0), histories, labels, negatives)
     (direct_loss / count).backward()
 
     assert count == 5
@@ -112,3 +112,35 @@ def test_hllm_trainer_context_manager_cleans_up_offload_file(tmp_path):
         trainer.train_step(histories, labels, negatives)
 
     assert not expected_state.exists()
+
+
+@pytest.mark.parametrize("device", ["cpu", "cuda"] if torch.cuda.is_available() else ["cpu"])
+def test_item_dropout_replay_matches_direct_gradients_and_preserves_rng(device):
+    model = _model()
+    config = copy.deepcopy(model.item_llm.config)
+    config.attention_dropout = 0.3
+    model.item_llm = LlamaModel(config)
+    model.to(device).train()
+    direct = copy.deepcopy(model)
+    ids, histories, labels, negatives = [tensor.to(device) for tensor in _batch()]
+    trainer = HLLMTrainer(model, ids, ids.ne(0), item_batch_size=2, micro_batch_size=2)
+    torch.manual_seed(42)
+    loss, count = trainer.backward(histories, labels, negatives)
+    after = torch.get_rng_state()
+    if device == "cuda":
+        cuda_after = torch.cuda.get_rng_state()
+
+    # Keep the same length-sorted chunks and random masks, but retain the full graph.
+    torch.manual_seed(42)
+    chunks = [direct.encode_items(tokens, mask) for _, tokens, mask in trainer._item_batches(torch.arange(1, 5))]
+    vectors = torch.cat([torch.zeros(1, model.d_model, device=device), *chunks])
+    states = direct.encode_users(vectors[histories], histories.ne(0))
+    valid = labels.ne(0)
+    reference = direct.sampled_loss(states[valid], vectors[labels[valid]], vectors[negatives])
+    (reference / count).backward()
+    assert loss == pytest.approx(reference.item())
+    torch.testing.assert_close(after, torch.get_rng_state())
+    if device == "cuda":
+        torch.testing.assert_close(cuda_after, torch.cuda.get_rng_state())
+    for (name, actual), (_, expected) in zip(model.named_parameters(), direct.named_parameters()):
+        torch.testing.assert_close(actual.grad, expected.grad, rtol=5e-4, atol=2e-5, msg=name)

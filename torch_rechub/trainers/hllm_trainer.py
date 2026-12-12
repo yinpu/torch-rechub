@@ -74,7 +74,8 @@ class HLLMTrainer:
 
     Applies one optimizer update per global batch of next-item targets while
     bounding activation memory by micro-batching user sequences and re-encoding
-    unique items in deterministic chunks during backward pass. Supports context
+    unique items in chunks during the backward pass. Re-encoding replays
+    the PyTorch CPU and local CUDA random states to preserve dropout masks. Supports context
     manager usage (`with HLLMTrainer(...) as trainer:`) to release file-backed
     CPU offload state automatically.
 
@@ -178,9 +179,12 @@ class HLLMTrainer:
             return self.model.encode_items(tokens, mask)
 
     @torch.no_grad()
-    def _item_vectors(self, batches):
+    def _item_vectors(self, batches, rng_states=None):
         vectors = torch.zeros((len(self.item_lengths), self.model.item_token.size(-1)), device=self.device)
         for ids, tokens, mask in batches:
+            if rng_states is not None:
+                cuda_state = torch.cuda.get_rng_state(self.device) if self.device.type == "cuda" else None
+                rng_states.append((torch.get_rng_state(), cuda_state))
             vectors[ids] = self._encode_items(tokens, mask).float()
         return vectors
 
@@ -203,7 +207,8 @@ class HLLMTrainer:
     def _backward(self, histories, labels, negatives, target_count):
         item_ids = torch.cat((histories.flatten(), labels.flatten(), negatives)).unique()
         batches = list(self._item_batches(item_ids[item_ids.ne(0)]))
-        vectors = self._item_vectors(batches).requires_grad_()
+        rng_states = []
+        vectors = self._item_vectors(batches, rng_states).requires_grad_()
         total_loss = torch.zeros((), device=self.device)
         order = histories.count_nonzero(dim=1).argsort()
         for rows in order.split(self.micro_batch_size):
@@ -216,11 +221,16 @@ class HLLMTrainer:
             loss = self.model.sampled_loss(states[valid], vectors[targets[valid]], vectors[negatives])
             (loss / target_count).backward()
             total_loss += loss.detach()
-        # Recompute one deterministic item batch at a time and pass the summed
-        # input and scoring gradients into the corresponding item activations.
-        for ids, tokens, mask in batches:
-            features = self._encode_items(tokens, mask)
-            features.backward(vectors.grad[ids].to(features.dtype))
+        # Replay each chunk's forward masks without advancing the caller's RNG
+        # or rewinding the intervening user-tower pass.
+        devices = [self.device] if self.device.type == "cuda" else []
+        with torch.random.fork_rng(devices=devices):
+            for (ids, tokens, mask), (cpu_state, cuda_state) in zip(batches, rng_states):
+                torch.set_rng_state(cpu_state)
+                if cuda_state is not None:
+                    torch.cuda.set_rng_state(cuda_state, self.device)
+                features = self._encode_items(tokens, mask)
+                features.backward(vectors.grad[ids].to(features.dtype))
         return total_loss
 
     def backward(self, histories, labels, negatives):

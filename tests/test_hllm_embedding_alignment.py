@@ -171,3 +171,27 @@ def test_hllm_multiple_sampled_loss_calls_before_single_backward():
 
     assert model.logit_scale.grad is not None
     assert states_a.grad is not None and states_b.grad is not None
+
+
+def test_hllm_hierarchical_state_dict_does_not_duplicate_user_llm():
+    transformers = pytest.importorskip("transformers")
+    cfg = transformers.LlamaConfig(vocab_size=12, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2)
+    model = HLLMModel.from_backbones(transformers.LlamaModel(cfg), transformers.LlamaModel(cfg), max_text_length=3)
+
+    keys = list(model.state_dict().keys())
+    assert model.user_model is None
+    assert any(key.startswith("user_llm.") for key in keys)
+    assert not any(key.startswith("user_model.") for key in keys)
+
+
+@pytest.mark.parametrize("initial, expected", [(-0.01, 1.), (4.62, 100.)])
+def test_cached_temperature_recovers_after_crossing_bounds(initial, expected):
+    model = HLLMModel(torch.eye(4), vocab_size=4, d_model=4, n_heads=1, n_layers=1, learn_temperature=True)
+    with torch.no_grad():
+        model.logit_scale.fill_(initial)
+    # Sampled softmax scores positives and negatives before a single backward.
+    scores = model.score_items(torch.eye(4)) + model.score_items(torch.eye(4))
+    scores.sum().backward()
+    assert model.logit_scale.exp().item() == pytest.approx(expected)
+    # Two passes over three non-padding unit vectors.
+    assert model.logit_scale.grad.item() == pytest.approx(6 * expected)
