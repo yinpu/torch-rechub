@@ -142,5 +142,5 @@ uv run --extra generative python examples/generative/run_hllm_amazon_books.py \
 
 ## 五、显存优化与对比说明 [#五、显存优化与对比说明]
 
-- **显存控制**：全词表打分模式（`nce` / `cross_entropy`）需物化 `[B, L, V]` 张量；在大词表场景下切换 `--loss_type sampled_softmax`、通过 `--d_model` 将 2048/4096 维原始文本向量线性降维后再输入用户 Transformer，并开启 `--amp` 与 `--accumulation_steps`，即可在单张 16 GB 消费级显卡上平稳训练。
-- **实现边界**：原论文在大规模集群上采用预训练 LLM 初始化用户编码器并与物品侧编码器端到端联合微调；本仓库实现聚焦于验证“冻结预提取 LLM 物品语义表征 + 轻量因果 Transformer 用户建模”在单卡环境下的特征增益与迁移效率。
+- **显存控制**：全词表打分模式（`nce` / `cross_entropy`）需物化 `[B, L, V]` 张量；在大词表场景下切换 `--loss_type sampled_softmax`、通过 `--d_model` 将 2048/4096 维原始文本向量线性降维后再输入用户 Transformer，并开启 `--amp` 与 `--accumulation_steps`，可以降低显存占用。
+- **端到端微调**。若要同时更新物品和用户编码器，参阅 [HierarchicalHLLMModel 单步示例](/zh/models/generative#hierarchical-hllm)和 [Benchmark 复现指南](/zh/tools/benchmark)。

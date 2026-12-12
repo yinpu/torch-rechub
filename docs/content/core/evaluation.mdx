@@ -1,17 +1,22 @@
 ---
 title: "Training and Evaluation"
-description: "The four Torch-RecHub trainers (CTR, Match, MTL, and Seq), adaptive multi-task optimization, losses, and recommendation metrics"
+description: "High-level trainers and HLLMTrainer, adaptive multi-task optimization, losses, and recommendation metrics"
 sidebar: {"label": "Training and Evaluation"}
 ---
 
 <a id="training-and-evaluation"></a>
 
-Torch-RecHub provides four task-specific trainers that handle training loops, negative sampling, regularization, and offline evaluation:
+Torch-RecHub provides four high-level task-specific trainers that handle epoch loops, negative sampling, regularization, and offline evaluation, plus a step-level engine for end-to-end dual-LLM HLLM training:
 
 - **`CTRTrainer`** trains click-through rate and single-objective ranking models such as `DeepFM`, `DCNv2`, `DIN`, and `DIEN`.
 - **`MatchTrainer`** trains two-tower, multi-interest, and session-based retrieval models such as `DSSM`, `YouTubeDNN`, `MIND`, and `SASRec`.
 - **`MTLTrainer`** trains multi-task models such as `SharedBottom`, `ESMM`, `MMOE`, `PLE`, and `AITM`.
-- **`SeqTrainer`** trains large autoregressive sequential recommenders (`HSTUModel` and `HLLMModel`).
+- **`SeqTrainer`** trains large autoregressive sequential recommenders (`HSTUModel` and cached-embedding `HLLMModel`).
+- **`HLLMTrainer`** fine-tunes `HierarchicalHLLMModel` one step at a time (`backward` / `step` / `train_step` / `item_vectors`) with chunked item re-encoding, optional CPU AdamW offload, and `torchrun` support.
+
+**Distributed HLLMTrainer inputs.** With `torchrun`, initialize the process group and place each model replica on its local device before constructing the trainer. Pass identical global `histories`, `labels` and `negatives` on every rank. The trainer shards users and synchronizes gradients internally. Avoid pre-sharding with `DistributedSampler`. For one update, use `train_step` or call `backward` followed by `step`. See the [runnable single-step example](/models/generative#hierarchical-hllm).
+
+The diagram and the `fit`, `device` and `gpus` settings below apply to the four high-level trainers.
 
 ![Trainer lifecycle: monitor validation metrics each epoch, save improving checkpoints, and restore the best weights at the end](/img/diagrams/en/trainer_lifecycle.svg)
 
@@ -24,7 +29,7 @@ Configure validation, logging, and devices as follows.
 1. **Validation and restoring the best weights**
    With `fit(train_dl, val_dl)`, the trainer evaluates the validation set after each epoch. It saves the weights immediately when the metric reaches a new best and restores them at the end of training. `MTLTrainer.fit` requires a validation set. `CTRTrainer`, `MatchTrainer`, and `SeqTrainer` also accept the training set alone, in which case they save the final epoch's weights.
 2. **Logging and experiment tracking**
-   For `CTRTrainer`, `MatchTrainer`, and `MTLTrainer`, `fit(..., log_interval=10)` updates the average loss every 10 batches by default. Set the interval to `1` for a per-batch update. `SeqTrainer.fit(train_dl, val_dl)` uses a built-in logging interval. All trainers accept a `model_logger` for [experiment tracking](/tools/tracking).
+   For `CTRTrainer`, `MatchTrainer`, and `MTLTrainer`, `fit(..., log_interval=10)` updates the average loss every 10 batches by default. Set the interval to `1` for a per-batch update. `SeqTrainer.fit(train_dl, val_dl)` uses a built-in logging interval. All four high-level trainers accept a `model_logger` for [experiment tracking](/tools/tracking). `HLLMTrainer` is a step-level engine (`backward` / `step` / `train_step`) without `fit()` or `model_logger`, so callers drive logging, LR scheduling, and checkpointing directly in their training loop.
 3. **Single-device, multi-GPU, and accelerator configuration**
    - For a CPU or a single accelerator, pass `device="cpu"`, `device="cuda:0"` (NVIDIA CUDA or AMD ROCm), or `device="npu:0"` (Huawei Ascend).
    - On a machine with multiple GPUs, passing `device="cuda:0", gpus=[0, 1]` enables `torch.nn.DataParallel`. The saved weight keys carry a `module.` prefix. Remove the prefix when loading them into an unwrapped single-device model.

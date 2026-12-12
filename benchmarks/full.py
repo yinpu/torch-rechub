@@ -7,12 +7,14 @@ from pathlib import Path
 
 import yaml
 
+from benchmarks.full_runs._sequence.cli import RunOptions, add_arguments, resolve_options
+
 CONFIG = Path(__file__).parent / "configs" / "full.yaml"
 # yapf: disable
 SUPPORTED_MODELS = {
     "movielens": ("YoutubeDNN", "MIND", "ComirecDR", "ComirecSA", "DSSM", "GRU4Rec", "NARM", "STAMP", "SASRec", "SINE"),
-    "movielens_sequence": ("SASRec", "HSTU", "HLLM", "TIGER"),
-    "amazon_beauty_sequence": ("SASRec", "HSTU", "HLLM", "TIGER"),
+    "movielens_sequence": ("SASRec", "HSTU", "HLLM", "TIGER", "HierarchicalHLLM"),
+    "amazon_beauty_sequence": ("SASRec", "HSTU", "HLLM", "TIGER", "HierarchicalHLLM"),
     "criteo": ("WideDeep", "DeepFM", "DCN"),
     "avazu": ("WideDeep", "DeepFM", "DCN"),
     "amazon": ("DIN",),
@@ -37,7 +39,7 @@ def _parse_args(argv):
     for name, models in SUPPORTED_MODELS.items():
         command = datasets.add_parser(name, parents=[common], help=", ".join(models))
         if name.endswith("_sequence"):
-            command.add_argument("--item-artifacts", type=Path, help="Item map with embeddings for HLLM or semantic IDs for TIGER.")
+            add_arguments(command, name)
     defaults = argparse.Namespace(config=CONFIG, data=None, models=None, epochs=None, device="cuda:0", output=None)
     return parser, parser.parse_args(argv, namespace=defaults)
 
@@ -69,31 +71,32 @@ def main(argv=None):
         if exc.name == "pyarrow":
             parser.error(f"{args.dataset} requires PyArrow. Install it with uv sync --extra benchmark --extra bigdata.")
         raise
+    from benchmarks.full_runs._distributed import benchmark_device, create_output_directory, distributed_requested, is_primary, world_size
     from benchmarks.runner import collect_run_metadata
 
-    options = {}
-    report_epochs = epochs
+    options = RunOptions({}, epochs, args.dataset)
     if args.dataset.endswith("_sequence"):
-        if {"HLLM", "TIGER"}.intersection(models) and args.item_artifacts is None:
-            parser.error("HLLM and TIGER require --item-artifacts.")
-        options["item_artifacts"] = args.item_artifacts
-        epochs = experiment.BENCHMARK.epochs if epochs is None else epochs
-        budgets = dict.fromkeys(models, epochs)
-        if "TIGER" in models:
-            tiger_epochs = args.epochs or config.get("tiger_epochs", experiment.BENCHMARK.tiger_epochs or epochs)
-            if type(tiger_epochs) is not int or tiger_epochs < 1:
-                parser.error("tiger_epochs must be a positive integer")
-            options["tiger_epochs"] = budgets["TIGER"] = tiger_epochs
-        report_epochs = next(iter(budgets.values())) if len(set(budgets.values())) == 1 else None
-
-    output = args.output or Path("benchmark_results") / "full" / args.dataset
-    output.mkdir(parents=True, exist_ok=True)
-    metadata = collect_run_metadata()
-    metrics = experiment.run(data, output.resolve(), models, args.device, epochs=epochs, **options)
-    if report_epochs is not None:
-        metadata["epochs"] = report_epochs
-    result = {"dataset": args.dataset, "path": str(data), "device": args.device, "run": metadata, "metrics": metrics}
-    _write_report(output, result)
+        try:
+            options = resolve_options(experiment.BENCHMARK, models, config, args, epochs)
+        except ValueError as exc:
+            parser.error(str(exc))
+    if distributed_requested() and not options.distributed:
+        parser.error("Distributed runs require --models HierarchicalHLLM alone.")
+    output = args.output or Path("benchmark_results") / "full" / options.output_name
+    with benchmark_device(args.device) as device:
+        try:
+            create_output_directory(output, exist_ok=not options.require_new_output)
+        except FileExistsError:
+            parser.error(f"Choose a new output directory: {output}")
+        metadata = collect_run_metadata() if is_primary() else None
+        metrics = experiment.run(data, output.resolve(), models, str(device), epochs=epochs, **options.kwargs)
+        if is_primary():
+            if options.report_epochs is not None:
+                metadata["epochs"] = options.report_epochs
+            if world_size() > 1:
+                metadata["world_size"] = world_size()
+            result = {"dataset": args.dataset, "path": str(data), "device": str(device), "run": metadata, "metrics": metrics}
+            _write_report(output, result)
 
 
 def _write_report(output, result):
@@ -109,6 +112,8 @@ def _write_report(output, result):
     ]
     if "epochs" in run:
         lines.append(f"- Epochs: {run['epochs']}")
+    if run.get("world_size", 1) > 1:
+        lines.append(f"- Training processes: {run['world_size']}")
     lines.extend([
         f"- Git: `{run['git_commit']}`",
         f"- Started (UTC): {run['timestamp']}",

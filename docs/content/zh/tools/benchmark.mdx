@@ -89,7 +89,7 @@ sidebar: {"label": "Benchmark"}
 
 ### 6. MovieLens-1M（序列与生成式推荐） [#_6-movielens-1m-序列与生成式推荐]
 
-每位用户最后两次交互分别用于验证和测试。按验证集 NDCG@10 选权重，测试时过滤已见物品并保留当前目标。下表各行是三个种子（2022、2023、2024）各训练 10 轮的均值。TIGER 使用 20 路受限束搜索，只报告 Top-K 指标。
+每位用户最后两次交互分别用于验证和测试。按验证集 NDCG@10 选权重，测试时过滤已见物品并保留当前目标。`HierarchicalHLLM` 一行来自包含未提交改动的历史实验，使用种子 2022 训练 5 轮。其余四行是三个种子（2022、2023、2024）各训练 10 轮的均值。TIGER 使用 20 路受限束搜索，只报告 Top-K 指标。
 
 <include>/_excerpts/ml1m-sequence.md</include>
 
@@ -172,13 +172,34 @@ uv run --extra benchmark --extra generative python -m benchmarks.full amazon_bea
 
 运行完成后，输出目录下将自动生成 Markdown 汇总表 `suite.md` 与记录完整软硬件环境、Git 版本及原始分数的结构化归档文件 `suite.yaml`。
 
+#### HierarchicalHLLM
+
+`HierarchicalHLLM` 利用物品文本和用户历史联合训练两个解码器，需提供物品元数据和新的输出目录。默认下载固定版本的 TinyLlama-1.1B 3T，也可以用 `--checkpoint` 指定本地 Llama 底座。Beauty 使用 `amazon_beauty_sequence`、对应的 `--data` 和 `--meta meta_Beauty.json.gz`。
+
+```bash
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --models HierarchicalHLLM \
+    --data /path/to/ml-1m/ratings.dat \
+    --movies /path/to/ml-1m/movies.dat \
+    --output outputs/ml1m_hierarchical_hllm \
+    --device cuda:0 --offload-optimizer
+
+# 多卡示例，每进程一张 GPU，输出目录必须是新目录
+uv run --extra benchmark --extra generative torchrun --standalone --nproc-per-node=2 \
+    -m benchmarks.full movielens_sequence --models HierarchicalHLLM \
+    --data /path/to/ml-1m/ratings.dat --movies /path/to/ml-1m/movies.dat \
+    --output outputs/ml1m_hierarchical_hllm_multi --device cuda
+```
+
+`--offload-optimizer` 需要支持 BF16 的 CUDA 环境，每进程约需 15 GiB 主存和 8 GiB 临时磁盘。可用 `--micro-batch-size`、`--item-batch-size` 调整两侧显存开销。多卡只支持单独运行 `HierarchicalHLLM`，每个进程保留完整模型和梯度。
+
 ### 3. 全量数据集准备速查表 [#_3-全量数据集准备速查表]
 
 | 套件标识 | 数据集路径格式要求与获取地址 | 支持切换的内置模型 |
 | :--- | :--- | :--- |
 | `movielens` | 已有 `ml-1m.csv` 可直接使用。使用 [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) 原始数据时，将三份 `.dat` 文件放在 `examples/matching/data/ml-1m/` 下。从仓库根目录先执行 `cd examples/matching`，再执行 `python data/ml-1m/preprocess_ml.py`，CSV 会生成在这三份文件所在的目录。 | `YoutubeDNN`、`MIND`、`ComirecDR`、`ComirecSA`、`DSSM`、`GRU4Rec`、`NARM`、`STAMP`、`SASRec`、`SINE` |
-| `movielens_sequence` | [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) 原始 `ratings.dat` 或已生成的 `interactions.csv`；`--item-artifacts` 目录中需包含 `movie_id_map.json`，以及 `HLLM` 所需的 `item_embeddings.pt` 或 `TIGER` 所需的 `semantic_ids.json`。 | `SASRec`、`HSTU`、`HLLM`、`TIGER` |
-| `amazon_beauty_sequence` | SNAP Amazon 2014 5-core 原始 [`reviews_Beauty_5.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz)（或已保存的 `interactions.csv`）配合 [`meta_Beauty.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz)；先通过 `python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts` 生成 `--item-artifacts` 供 `HLLM` / `TIGER` 使用。 | `SASRec`、`HSTU`、`HLLM`、`TIGER` |
+| `movielens_sequence` | [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) 原始 `ratings.dat` 或已生成的 `interactions.csv`；`--item-artifacts` 目录中需包含 `movie_id_map.json`，以及 `HLLM` 所需的 `item_embeddings.pt` 或 `TIGER` 所需的 `semantic_ids.json`。 | `SASRec`、`HSTU`、`HLLM`、`TIGER`、`HierarchicalHLLM` |
+| `amazon_beauty_sequence` | SNAP Amazon 2014 5-core 原始 [`reviews_Beauty_5.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz)（或已保存的 `interactions.csv`）配合 [`meta_Beauty.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz)；先通过 `python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts` 生成 `--item-artifacts` 供 `HLLM` / `TIGER` 使用。 | `SASRec`、`HSTU`、`HLLM`、`TIGER`、`HierarchicalHLLM` |
 | `criteo` | 下载 [Criteo 7 分卷压缩包](https://aistudio.baidu.com/dataset/detail/389642) 解压合并后的 `criteo.csv` | `WideDeep`、`DeepFM`、`DCN` |
 | `avazu` | 包含 `train.csv`、`valid.csv`、`test.csv` 的原始压缩包 [Avazu_x1.zip](https://zenodo.org/records/5700987) | `WideDeep`、`DeepFM`、`DCN` |
 | `amazon` | 包含 `user_id`、`item_id`、`cate_id`、`time` 四列的完整 CSV（[Amazon Electronics](https://aistudio.baidu.com/dataset/detail/355993)） | `DIN` |

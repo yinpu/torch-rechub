@@ -21,7 +21,7 @@ Torch-RecHub implements **34** classic and recent recommendation models. All use
 | | Ranking with user behavior sequences | `DIN`, `DIEN`, `BST` | Candidate-conditioned target attention, interest evolution with AUGRU, and Transformers | `CTRTrainer` |
 | **[Multi-task learning](/models/mtl)** | Hard sharing and gated experts | `SharedBottom`, `MMOE`, `PLE` | A shared bottom, multi-gate mixtures of experts, or progressive extraction of task-specific and shared representations (CGC) | `MTLTrainer` |
 | | Dependencies across conversion stages | `ESMM`, `AITM` | Model CTCVR as a product of probabilities over all impressions to address sample selection bias, or use adaptive attention to transfer information between conversion stages | `MTLTrainer` |
-| **[Generative recommendation](/models/generative)** | Large-scale discriminative sequence models | `HSTUModel`, `HLLMModel` | Hierarchical sequential transduction units with relative position and time biases, or frozen LLM text embeddings and a causal Transformer | `SeqTrainer` |
+| **[Generative recommendation](/models/generative)** | Large-scale discriminative sequence models | `HSTUModel`, `HLLMModel`, `HierarchicalHLLMModel` | Hierarchical sequential transduction units with relative position and time biases, or cached/end-to-end hierarchical LLM item & user modeling | `SeqTrainer` / `HLLMTrainer` |
 | | Generating discrete semantic IDs | `RQVAEModel`, `TIGERModel` | Multi-stage residual vector quantization (RQ-VAE) learns discrete semantic codebooks. T5 generates codes using trie-constrained beam search. | `RQVAETrainer` / custom script |
 
 ---

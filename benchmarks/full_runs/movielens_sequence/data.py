@@ -29,3 +29,9 @@ def movie_texts(path, item_ids):
     if missing:
         raise ValueError(f"Movie metadata is missing {len(missing)} IDs, including {min(missing)}.")
     return [metadata[movie] for movie in item_ids], 0
+
+
+def hllm_texts(path, item_ids):
+    """The end-to-end Item LLM additionally uses a compression prompt."""
+    texts, _ = movie_texts(path, item_ids)
+    return ["Compress the following sentence into embedding: " + text for text in texts], 0

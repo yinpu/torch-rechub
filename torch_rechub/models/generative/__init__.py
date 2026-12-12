@@ -1,10 +1,11 @@
 """Generative Recommendation Models."""
 
+from .hierarchical_hllm import HierarchicalHLLMModel
 from .hllm import HLLMModel
 from .hstu import HSTUModel
 from .rqvae import RQVAEModel
 
-__all__ = ['HSTUModel', 'HLLMModel', 'RQVAEModel', 'TIGERModel']
+__all__ = ['HSTUModel', 'HLLMModel', 'HierarchicalHLLMModel', 'RQVAEModel', 'TIGERModel']
 
 
 def __getattr__(name):

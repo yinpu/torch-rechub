@@ -10,7 +10,7 @@ sidebar: {"label": "Generative Models"}
 Advances in large models and autoregressive sequence architectures have made **generative recommendation** a major research direction: a unified sequence generation task can replace a cascade of recommendation modules. Torch-RecHub implements two representative approaches in `torch_rechub.models.generative`.
 
 1. **Large-scale discriminative autoregressive sequence models (`HSTUModel` and `HLLMModel`)**
-   These models encode the context at each position in a user's interaction history. At each step, they predict the next item by scoring the candidate vocabulary with dot products or temperature-scaled cosine similarity. Both use `SeqTrainer`.
+   These models encode the context at each position in a user's interaction history. At each step, they predict the next item by scoring the candidate vocabulary with dot products or temperature-scaled cosine similarity. Both use `SeqTrainer`. For joint fine-tuning of two language models, use `HierarchicalHLLMModel` with `HLLMTrainer`.
 2. **Generative retrieval with discrete semantic IDs (`RQVAEModel` and `TIGERModel`)**
    A multi-stage residual vector quantizer (`RQVAEModel`) compresses dense item content representations into hierarchical discrete codes, or semantic IDs, such as `<a_12><b_7><c_91>`. An encoder-decoder (`TIGERModel`) then generates the next item's semantic ID autoregressively with trie-constrained beam search.
 
@@ -22,6 +22,7 @@ Advances in large models and autoregressive sequence architectures have made **g
 | :--- | :--- | :--- | :--- | :--- |
 | `HSTUModel` | Autoregressive hierarchical sequential transduction | Item ID sequence `seq_tokens` and relative time differences `time_diffs` in seconds | Vocabulary scores of shape `(B, L, vocab_size)` | `SeqTrainer` · [Reproducing HSTU](/blog/hstu_reproduction) |
 | `HLLMModel` | Precomputed LLM text representations and a causal Transformer | Item ID sequence and a frozen matrix of precomputed item text embeddings | Temperature-scaled cosine logits of shape `(B, L, vocab_size)` | `SeqTrainer` · [Reproducing HLLM](/blog/hllm_reproduction) |
+| `HierarchicalHLLMModel` | Joint fine-tuning of two causal decoders | Item token table, histories, labels and negatives | Summed sampled NCE loss | `HLLMTrainer` · [One training step](#hierarchical-hllm) |
 | `RQVAEModel` | Multi-stage residual vector quantization (codebook learning) | Precomputed dense text or multimodal item representations `(N_items, D_in)` | Reconstructed vectors, quantization loss, and an exported semantic ID dictionary | `RQVAETrainer` · [Reproducing TIGER](/blog/tiger_reproduction) |
 | `TIGERModel` | Autoregressive retrieval with semantic IDs | Historical interactions mapped to semantic ID tokens | Top-K semantic IDs decoded with constrained beam search | Hugging Face/PyTorch loop · [Reproducing TIGER](/blog/tiger_reproduction) |
 
@@ -116,6 +117,41 @@ logits = model(seq_tokens, time_diffs)  # Output shape: [16, 50, vocab_size]
 | `max_seq_len` | `int` | Maximum supported sequence length | `256` |
 | `use_rel_pos_bias` / `use_time_embedding` | `bool` | Enable relative position attention bias / time-difference embeddings at the input | `True` / `True` |
 | `temperature` | `float` | Temperature $$\tau$$ used to divide normalized cosine scores | `0.07` |
+
+### End-to-end training with HierarchicalHLLMModel [#hierarchical-hllm]
+
+With the `generative` extra installed, this CPU example uses two small, randomly initialized Llama decoders to demonstrate the input format and one optimizer update. See [Benchmarks](/tools/benchmark) for pretrained weights and full runs.
+
+```python
+import torch
+from transformers import LlamaConfig, LlamaModel
+from torch_rechub.models.generative import HierarchicalHLLMModel
+from torch_rechub.trainers import HLLMTrainer
+
+torch.manual_seed(42)
+config = LlamaConfig(
+    vocab_size=32, hidden_size=16, intermediate_size=32,
+    num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+)
+model = HierarchicalHLLMModel(LlamaModel(config), LlamaModel(config), max_text_length=3)
+item_input_ids = torch.tensor([[0, 0, 0], [0, 1, 4], [0, 1, 5], [1, 8, 6], [1, 9, 7]])
+histories = torch.tensor([[0, 1, 2], [2, 3, 1]])
+labels = torch.tensor([[0, 2, 3], [3, 1, 4]])
+negatives = torch.tensor([1, 2, 4])
+
+model.train()
+with HLLMTrainer(model, item_input_ids, item_input_ids.ne(0),
+                 item_batch_size=2, micro_batch_size=1) as trainer:
+    loss_sum, target_count = trainer.train_step(histories, labels, negatives)
+    print(loss_sum / target_count)
+    model.eval()
+    catalog = trainer.item_vectors(torch.arange(1, 5))
+    assert catalog.shape == (5, 16)
+```
+
+`HierarchicalHLLMModel` and `HLLMTrainer` use the same left-padded token table. Reserve row 0 for PAD with an empty mask. Item IDs start at 1 and label 0 skips a loss term. The two independent causal backbones need the same hidden size and must accept `inputs_embeds`, `attention_mask` and `position_ids`.
+
+Calling the model directly encodes the full catalog and returns a summed loss. The trainer re-encodes only items in the current batch. For evaluation, `item_vectors` returns a dense table indexed by catalog ID. See [Training and evaluation](/core/evaluation) for distributed inputs.
 
 **Paper:** Chen, Junyi, et al. *"HLLM: Enhancing Sequential Recommendations via Hierarchical Large Language Models for Item and User Modeling."* arXiv:2409.12740 (2024).
 

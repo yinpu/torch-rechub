@@ -21,7 +21,7 @@ Torch-RecHub 在统一的 `torch.nn.Module` 与 `{feature_name: Tensor}` 输入�
 | | 用户行为序列精排 | `DIN`、`DIEN`、`BST` | 基于候选物品的目标注意力（Target Attention）、AUGRU 兴趣演化与 Transformer | `CTRTrainer` |
 | **[多任务学习](/zh/models/mtl)** | 硬共享与门控专家 | `SharedBottom`、`MMOE`、`PLE` | 底层硬共享、多门控专家混合与任务专属/共享渐进分层提取（CGC） | `MTLTrainer` |
 | | 转化链路时序依赖 | `ESMM`、`AITM` | 全样本空间 CTCVR 概率乘积消偏、多步转化自适应注意力信息传递 | `MTLTrainer` |
-| **[生成式推荐](/zh/models/generative)** | 判别式大规模序列 | `HSTUModel`、`HLLMModel` | 层次化顺序转导单元（含相对时空偏置）、冻结 LLM 文本向量与因果 Transformer | `SeqTrainer` |
+| **[生成式推荐](/zh/models/generative)** | 判别式大规模序列 | `HSTUModel`、`HLLMModel`、`HierarchicalHLLMModel` | 层次化顺序转导单元（含相对时空偏置）、离线缓存或端到端层次化双 LLM 序列建模 | `SeqTrainer` / `HLLMTrainer` |
 | | 离散语义 ID 生成 | `RQVAEModel`、`TIGERModel` | 多级残差向量量化（RQ-VAE）构建离散语义码本 + T5 前缀树受限束搜索生成 | `RQVAETrainer` / 自定义脚本 |
 
 ---

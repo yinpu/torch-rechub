@@ -31,11 +31,13 @@ MovieLens-1M has 1,000,209 events, 6,040 users and 3,706 movies. Each user contr
 
 - **SASRec / HSTU / HLLM**: 32-dim, 2 layers, 2 heads, dropout 0.2, 200-item history, temperature-scaled (`0.1`) full-catalog cross-entropy, `AdamW(lr=1e-3, weight_decay=1e-5)`, batch size 64, 10 epochs across seeds `2022 / 2023 / 2024` (mean reported below). HLLM uses frozen 384-dim MiniLM vectors with a trainable 32-dim projection. It ran on an RTX 4070 Ti SUPER with native BF16 autocast, Python 3.12.4 and PyTorch 2.10.0+cu128.
 - **TIGER**: T5 (`d_model=128`, `d_kv=64`, `d_ff=1024`, 4+4 layers, 6 heads, dropout 0.1, `initializer_factor=0.1`) over RQ-VAE semantic IDs built from the same MiniLM embeddings, with 2,000 hashed user tokens and 20-item right-padded histories, covering all 647,619 training targets per epoch with `AdamW(lr=3e-3, weight_decay=0.01)` and 5% warmup cosine schedule for 10 epochs (seeds `2022 / 2023 / 2024`, 20-beam trie-constrained search). Individual seed test Hit@10 / NDCG@10: `0.240728 / 0.138348` (2022), `0.237748 / 0.134291` (2023), `0.232450 / 0.128326` (2024).
+- **HierarchicalHLLM** jointly fine-tuned two TinyLlama-1.1B 3T decoders with 512 shared negatives per batch of 128 users, learning rate `1e-4` and seed 2022. This historical run used Python 3.12.4, PyTorch 2.10.0+cu128, BF16 weights and FP32 AdamW on CPU. It included uncommitted changes on top of `6e87f4d`. The base commit alone cannot reproduce it. The other rows report three-seed means.
 
 <!-- ANCHOR: ml1m_sequence -->
 
 | Model | Configuration | GAUC | Recall@5 / Hit@5 | Recall@10 / Hit@10 | NDCG@5 | NDCG@10 |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HierarchicalHLLM | TinyLlama-1.1B × 2, 5 ep (seed 2022) | 0.931206 | 0.177483 | 0.261921 | 0.117850 | 0.145131 |
 | HSTU | 32-dim / 2 layers, 10 ep (3-seed mean) | 0.927525 | 0.175773 | 0.256291 | 0.117937 | 0.143949 |
 | SASRec | 32-dim / 2 layers, 10 ep (3-seed mean) | 0.924747 | 0.163135 | 0.239680 | 0.110517 | 0.135133 |
 | TIGER | T5 (128-dim / 4+4 layers, `init=0.1`), 10 ep (3-seed mean) | — | 0.162141 | 0.236976 | 0.109576 | 0.133655 |
@@ -133,7 +135,7 @@ Both models trained for two epochs. About 10% of search IDs from the training fi
 | Dataset | Training examples | Validation examples | Test examples | Training batch size |
 | --- | ---: | ---: | ---: | ---: |
 | MovieLens-1M | 982,089 | 6,040 | 6,040 | 512 |
-| MovieLens-1M (sequence) | 647,619 (6,040 sequences) | 6,040 | 6,040 | 64 / 256 |
+| MovieLens-1M (sequence) | 647,619 (6,040 sequences) | 6,040 | 6,040 | 64 / 256 / 128 |
 | Amazon-Beauty (sequence) | 128,031 (22,363 sequences) | 22,363 | 22,363 | 128 / 256 |
 | Avazu_x1 | 28,300,276 | 4,042,897 | 8,085,794 | 8,192 |
 | Criteo | 32,088,431 | 4,584,061 | 9,168,125 | 16,384 |

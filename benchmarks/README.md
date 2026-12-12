@@ -44,6 +44,8 @@ uv run --extra benchmark python -m benchmarks.full amazon_beauty_sequence --data
 
 按[复现指南](../docs/content/zh/tools/benchmark.mdx)生成与物品 ID 对齐的预计算向量（`HLLM`）或语义 ID（`TIGER`）。参阅[切分与评估规则](./BENCHMARK_DESIGN.md)和[完整指标与输入哈希](./FULL_RESULTS.md)。
 
+端到端 `HierarchicalHLLM` 直接使用原始物品元数据。可用 `python -m benchmarks.full movielens_sequence --help` 查看微批、显存卸载和检查点选项。
+
 ## 用自己的数据比较模型
 
 从仓库根目录运行。先按设备安装 PyTorch，再安装实验依赖。Criteo 和 AliExpress 的全量模板使用 PyArrow，需要加上 `--extra bigdata`。

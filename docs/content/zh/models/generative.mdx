@@ -10,7 +10,7 @@ sidebar: {"label": "生成式模型"}
 随着大模型与序列自回归架构在推荐领域的演进，以统一序列生成替代传统级联多模块的**生成式推荐（Generative Recommendation）**成为主流前沿方向。Torch-RecHub 在 `torch_rechub.models.generative` 中实现了两类代表性技术路线：
 
 1. **判别式大规模自回归序列模型（`HSTUModel`、`HLLMModel`）**：
-   沿用户历史交互时间轴逐位置编码上下文，在每个时间步通过点积或温度余弦相似度直接对候选物品词表打分预测下一交互物品，统一使用 `SeqTrainer` 训练。
+   沿用户历史交互时间轴逐位置编码上下文，在每个时间步通过点积或温度余弦相似度直接对候选物品词表打分预测下一交互物品，使用 `SeqTrainer` 训练。端到端微调两个语言模型时，使用 `HierarchicalHLLMModel` 和 `HLLMTrainer`。
 2. **离散语义 ID 生成式检索流水线（`RQVAEModel` + `TIGERModel`）**：
    先使用多级残差向量量化器（`RQVAEModel`）将物品内容稠密表征压缩为层次化离散语义码（Semantic ID，如 `<a_12><b_7><c_91>`），再通过编码器-解码器架构（`TIGERModel`）配合前缀树（Trie）受限束搜索直接自回归生成下一物品的语义 ID。
 
@@ -22,6 +22,7 @@ sidebar: {"label": "生成式模型"}
 | :--- | :--- | :--- | :--- | :--- |
 | `HSTUModel` | 层次化顺序转导自回归 | 物品 ID 序列 `seq_tokens` + 秒级相对时间差 `time_diffs` | `(B, L, vocab_size)` 词表得分 | `SeqTrainer` · [HSTU 复现说明](/zh/blog/hstu_reproduction) |
 | `HLLMModel` | 预提取 LLM 文本表征 + 因果 Transformer | 物品 ID 序列 + 冻结的预计算物品文本向量矩阵 | `(B, L, vocab_size)` 温度余弦 Logits | `SeqTrainer` · [HLLM 复现说明](/zh/blog/hllm_reproduction) |
+| `HierarchicalHLLMModel` | 双因果语言模型联合微调 | 物品文本表、历史、标签和负例 | 采样 NCE 损失之和 | `HLLMTrainer` · [单步示例](#hierarchical-hllm) |
 | `RQVAEModel` | 多级残差向量量化（码本学习） | 预提取的物品文本/多模态稠密表征 `(N_items, D_in)` | 重建向量、量化损失与离散语义 ID 映射字典 | `RQVAETrainer` · [TIGER 复现说明](/zh/blog/tiger_reproduction) |
 | `TIGERModel` | 基于语义 ID 的自回归生成检索 | 映射为语义 ID Token 的历史交互序列 | 受限 Beam Search 解码出的 Top-K 语义 ID | HuggingFace/PyTorch 循环 · [TIGER 复现说明](/zh/blog/tiger_reproduction) |
 
@@ -116,6 +117,41 @@ logits = model(seq_tokens, time_diffs)  # 输出形状: [16, 50, vocab_size]
 | `max_seq_len` | `int` | 最大支持序列长度 | `256` |
 | `use_rel_pos_bias` / `use_time_embedding` | `bool` | 是否启用相对位置注意力偏置 / 输入时间差 Embedding | `True` / `True` |
 | `temperature` | `float` | 归一化余弦相似度除数温度 $$\tau$$ | `0.07` |
+
+### HierarchicalHLLMModel 端到端训练 [#hierarchical-hllm]
+
+安装 `generative` 依赖后，下面的示例可在 CPU 上直接运行。它使用两个随机初始化的小型 Llama 验证数据格式和一次参数更新。正式实验的预训练权重与命令见 [Benchmark](/zh/tools/benchmark)。
+
+```python
+import torch
+from transformers import LlamaConfig, LlamaModel
+from torch_rechub.models.generative import HierarchicalHLLMModel
+from torch_rechub.trainers import HLLMTrainer
+
+torch.manual_seed(42)
+config = LlamaConfig(
+    vocab_size=32, hidden_size=16, intermediate_size=32,
+    num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+)
+model = HierarchicalHLLMModel(LlamaModel(config), LlamaModel(config), max_text_length=3)
+item_input_ids = torch.tensor([[0, 0, 0], [0, 1, 4], [0, 1, 5], [1, 8, 6], [1, 9, 7]])
+histories = torch.tensor([[0, 1, 2], [2, 3, 1]])
+labels = torch.tensor([[0, 2, 3], [3, 1, 4]])
+negatives = torch.tensor([1, 2, 4])
+
+model.train()
+with HLLMTrainer(model, item_input_ids, item_input_ids.ne(0),
+                 item_batch_size=2, micro_batch_size=1) as trainer:
+    loss_sum, target_count = trainer.train_step(histories, labels, negatives)
+    print(loss_sum / target_count)
+    model.eval()
+    catalog = trainer.item_vectors(torch.arange(1, 5))
+    assert catalog.shape == (5, 16)
+```
+
+`HierarchicalHLLMModel` 与 `HLLMTrainer` 使用同一份左填充文本表。第 0 行留给 PAD，掩码全为假。物品编号从 1 开始，标签 0 跳过损失。两个独立的因果底座需有相同的隐藏维度，并支持 `inputs_embeds`、`attention_mask` 和 `position_ids`。
+
+直接调用模型会编码全库并返回损失之和。训练器只重编码当前批次涉及的物品，`item_vectors` 在评估时仍返回按全库编号索引的稠密表。多卡输入约定见[训练与评估](/zh/core/evaluation)。
 
 **论文**：Chen, Junyi, et al. *"HLLM: Enhancing Sequential Recommendations via Hierarchical Large Language Models for Item and User Modeling."* arXiv:2409.12740 (2024).
 

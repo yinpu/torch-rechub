@@ -44,7 +44,7 @@ Torch-RecHub 以 **`{feature_name: Tensor}` 字典输入** 作为贯穿数据处
 | **候选召回** | 从海量物品库中为每个用户快速筛选百/千级候选集；输入为用户画像、历史交互序列与全量物品表 | `DSSM`、`YouTubeDNN`、`MIND`、`ComiRec`、`SASRec`、`SINE` | `MatchTrainer`（支持 Point / Pair / List-wise 及批内负采样） | [召回模型库](/zh/models/matching) · [召回实战教程](/zh/tutorials/retrieval) |
 | **排序 / CTR 预估** | 对曝光候选精准预估点击率或转化分数并重排；输入为用户、候选物品、上下文及行为序列特征 | `WideDeep`、`DeepFM`、`DCNv2`、`FiBiNet`、`AutoInt`、`DIN`、`DIEN`、`BST` | `CTRTrainer` | [排序模型库](/zh/models/ranking) · [排序实战教程](/zh/tutorials/ctr) |
 | **多任务学习** | 在单次前向推理中联合预估点击、加购、购买或时长等多个关联目标，缓解样本选择偏差与任务冲突 | `SharedBottom`、`ESMM`、`MMoE`、`PLE`、`AITM` | `MTLTrainer`（可选 UWL 任务损失加权） | [多任务模型库](/zh/models/mtl) · [多任务实战教程](/zh/tutorials/pipeline) |
-| **序列与生成式推荐** | 基于时序交互序列直接自回归预测下一物品，或通过残差量化语义 ID（Semantic ID）生成推荐结果 | `HSTU`、`HLLM`、`RQ-VAE`、`TIGER` | `SeqTrainer` / `RQVAETrainer` | [生成式模型库](/zh/models/generative) |
+| **序列与生成式推荐** | 基于时序交互序列直接自回归预测下一物品，或通过残差量化语义 ID（Semantic ID）生成推荐结果 | `HSTU`、`HLLM`、`RQ-VAE`、`TIGER` | `SeqTrainer` / `HLLMTrainer` / `RQVAETrainer` | [生成式模型库](/zh/models/generative) |
 
 ---
 

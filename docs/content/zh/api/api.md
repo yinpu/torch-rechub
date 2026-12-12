@@ -1326,6 +1326,130 @@ own PyArrow Dataset/Scanner, and yields dicts of column tensors batch by batch.
 
 ### `generative/` {#generative}
 
+#### `hierarchical_hllm` {#hierarchical-hllm}
+
+模块: `torch_rechub.models.generative.hierarchical_hllm`
+
+##### `HierarchicalHLLMModel` {#hierarchicalhllmmodel}
+
+Jointly train two causal decoders with a sampled cosine loss.
+
+The item decoder reads text followed by a learned token. The user decoder
+consumes the resulting item vectors in chronological order. Both backbones
+must accept inputs_embeds, attention_mask and position_ids, and return
+last_hidden_state. Use HLLMModel with SeqTrainer for cached item vectors.
+
+**参数**
+
+- `item_llm` (`nn.Module`): Causal text decoder with get_input_embeddings() and config.hidden_size.
+- `user_llm` (`nn.Module`): Independent user decoder with the same hidden size. Its input embedding
+  weights are frozen because the user tower receives vectors directly.
+- `max_text_length` (`int, default=256`): Maximum number of text tokens before appending the learned item token.
+- `negative_threshold` (`float, default=0.99`): Mask negatives whose cosine similarity to the positive exceeds this value.
+- `temperature` (`float, default=0.07`): Initial temperature for the learned cosine score multiplier.
+
+
+References
+----------
+Chen et al., HLLM: Enhancing Sequential Recommendations via Hierarchical
+Large Language Models for Item and User Modeling (2024).
+
+###### `HierarchicalHLLMModel.encode_items` {#hierarchicalhllmmodel-encode-items}
+
+```python
+encode_items(self, input_ids, attention_mask)
+```
+
+Encode tokenized item text by appending the learned `item_token`.
+
+**参数**
+
+- `input_ids` (`torch.Tensor`): Left-padded item token IDs of shape `(B, T)`.
+- `attention_mask` (`torch.Tensor`): Boolean or binary mask of shape `(B, T)`.
+
+**返回**
+
+- `torch.Tensor`: Item embeddings of shape `(B, d_model)`.
+
+###### `HierarchicalHLLMModel.encode_users` {#hierarchicalhllmmodel-encode-users}
+
+```python
+encode_users(self, item_vectors, attention_mask)
+```
+
+Encode sequences of item vectors with the causal User LLM.
+
+**参数**
+
+- `item_vectors` (`torch.Tensor`): Sequence of item vectors of shape `(B, L, d_model)`.
+- `attention_mask` (`torch.Tensor`): Attention mask of shape `(B, L)`.
+
+**返回**
+
+- `torch.Tensor`: Hidden user states of shape `(B, L, d_model)`.
+
+###### `HierarchicalHLLMModel.clamp_logit_scale` {#hierarchicalhllmmodel-clamp-logit-scale}
+
+```python
+clamp_logit_scale(self)
+```
+
+Constrain the learned score multiplier to the reference range `[1, 100]`.
+
+###### `HierarchicalHLLMModel.sampled_loss` {#hierarchicalhllmmodel-sampled-loss}
+
+```python
+sampled_loss(self, states, positives, negatives)
+```
+
+Sum the cosine NCE loss over valid next-item targets with false-negative masking.
+
+**参数**
+
+- `states` (`torch.Tensor`): User hidden states at valid target positions, shape `(N, d_model)`.
+- `positives` (`torch.Tensor`): Positive target item vectors, shape `(N, d_model)`.
+- `negatives` (`torch.Tensor`): Shared negative item vectors, shape `(M, d_model)`.
+
+**返回**
+
+- `torch.Tensor`: Scalar summed cross-entropy loss.
+
+###### `HierarchicalHLLMModel.score_items` {#hierarchicalhllmmodel-score-items}
+
+```python
+score_items(self, states, item_vectors, item_ids = None, paired = False)
+```
+
+Score all candidate vectors or one aligned candidate per user state.
+
+###### `HierarchicalHLLMModel.compute_loss` {#hierarchicalhllmmodel-compute-loss}
+
+```python
+compute_loss(self, item_input_ids, item_attention_mask, histories, targets, negatives)
+```
+
+Encode item text and user histories end to end and return summed sampled NCE loss.
+
+**参数**
+
+- `item_input_ids` (`torch.Tensor`): Left-padded catalog of shape `(N_items + 1, T)` including PAD row 0.
+- `item_attention_mask` (`torch.Tensor`): Mask matching `item_input_ids`, with row 0 entirely masked.
+- `histories` (`torch.Tensor`): Left-padded 1-based item ID histories of shape `(B, L)`.
+- `targets` (`torch.Tensor`): Shifted next-item target IDs of shape `(B, L)` with `0` for PAD.
+- `negatives` (`torch.Tensor`): Shared 1-based negative item IDs of shape `(M,)`.
+
+**返回**
+
+- `torch.Tensor`: Scalar summed cosine NCE loss over all valid next-item targets.
+
+###### `HierarchicalHLLMModel.forward` {#hierarchicalhllmmodel-forward}
+
+```python
+forward(self, item_input_ids, item_attention_mask, histories, targets, negatives)
+```
+
+Compute the summed sampled loss. Use HLLMTrainer for larger catalogs.
+
 #### `hllm` {#hllm}
 
 模块: `torch_rechub.models.generative.hllm`
@@ -3524,6 +3648,120 @@ Draw the model; see utils.visualization.visualize_model for options.
 
 Inputs are generated from model features unless input_data is provided.
 Example: trainer.visualization(save_path="model.png", depth=3).
+
+### `hllm_trainer` {#hllm-trainer}
+
+模块: `torch_rechub.trainers.hllm_trainer`
+
+#### `HLLMTrainer` {#hllmtrainer}
+
+Step-level training engine for `HierarchicalHLLMModel`.
+
+Call train_step for one update or use backward and step separately.
+The caller controls learning-rate scheduling, checkpoints and evaluation.
+
+Applies one optimizer update per global batch of next-item targets while
+bounding activation memory by micro-batching user sequences and re-encoding
+unique items in chunks during the backward pass. Re-encoding replays
+the PyTorch CPU and local CUDA random states to preserve dropout masks. Supports context
+manager usage (`with HLLMTrainer(...) as trainer:`) to release file-backed
+CPU offload state automatically.
+
+**参数**
+
+- `model` (`HierarchicalHLLMModel`): Model initialized with `item_llm` and
+  `user_llm`.
+- `item_input_ids` (`torch.Tensor`): Left-padded item token table of shape `(vocab_size, max_len)` with row
+  `0` reserved for padding.
+- `item_attention_mask` (`torch.Tensor`): Boolean mask matching `item_input_ids`. Every real item (row `>= 1`)
+  must contain at least one valid token.
+- `item_batch_size` (`int, default=64`): Number of unique items encoded per chunk.
+- `micro_batch_size` (`int, default=8`): Number of user sequences processed per user-tower micro-batch.
+- `mixed_precision` (`bool, default=False`): Enable BF16 autocast for Item LLM and User LLM forward passes.
+- `learning_rate` (`float, default=1e-4`): AdamW learning rate.
+- `weight_decay` (`float, default=0.01`): AdamW weight decay.
+- `max_grad_norm` (`float, optional`): If provided, clip global gradient norm before each optimizer step.
+- `offload_directory` (`str or Path, optional`): If provided, keep FP32 master weights and first moments on CPU and map
+  AdamW second moments to a rank-scoped file inside this directory.
+
+##### `HLLMTrainer.close` {#hllmtrainer-close}
+
+```python
+close(self)
+```
+
+Release any file-backed CPU offload state.
+
+##### `HLLMTrainer.item_vectors` {#hllmtrainer-item-vectors}
+
+```python
+item_vectors(self, item_ids)
+```
+
+Encode selected real items into a table indexed by catalog IDs.
+
+**参数**
+
+- `item_ids` (`torch.Tensor`): 1D tensor of 1-based item catalog IDs to encode.
+
+**返回**
+
+- `torch.Tensor`: Dense table of shape `(vocab_size, d_model)` containing encoded item
+  vectors at `item_ids` and zeros elsewhere.
+
+##### `HLLMTrainer.backward` {#hllmtrainer-backward}
+
+```python
+backward(self, histories, labels, negatives)
+```
+
+Populate gradients for one global step and return the summed loss and target count.
+
+**说明**
+
+In distributed (`torchrun`) runs, every rank must pass the **identical
+global batch** (`histories`, `labels`, and `negatives`). This method
+shards `histories` and `labels` internally by `rank::world_size` and
+all-reduces gradients across ranks, so do not pre-shard batches with
+`DistributedSampler`.
+
+**参数**
+
+- `histories` (`torch.Tensor`): Left-padded item ID histories of shape `(B, L)`.
+- `labels` (`torch.Tensor`): Shifted next-item target IDs of shape `(B, L)` with `0` for PAD.
+- `negatives` (`torch.Tensor`): Shared negative item IDs of shape `(M,)`.
+
+**返回**
+
+- `tuple[float, int]`: `(summed_loss, target_count)` across the global batch.
+
+##### `HLLMTrainer.step` {#hllmtrainer-step}
+
+```python
+step(self)
+```
+
+Apply one optimizer update, clamp `logit_scale`, and clear gradients.
+
+##### `HLLMTrainer.train_step` {#hllmtrainer-train-step}
+
+```python
+train_step(self, histories, labels, negatives)
+```
+
+Run one full global backward pass and optimizer step.
+
+See `backward` for the distributed global-batch contract.
+
+**参数**
+
+- `histories` (`torch.Tensor`): Left-padded item ID histories of shape `(B, L)`.
+- `labels` (`torch.Tensor`): Shifted next-item target IDs of shape `(B, L)` with `0` for PAD.
+- `negatives` (`torch.Tensor`): Shared negative item IDs of shape `(M,)`.
+
+**返回**
+
+- `tuple[float, int]`: `(summed_loss, target_count)` across the global batch.
 
 ### `match_trainer` {#match-trainer}
 

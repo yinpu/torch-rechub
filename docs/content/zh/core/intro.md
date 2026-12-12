@@ -110,7 +110,7 @@ test_auc = trainer.evaluate(trainer.model, test_dl)
 | **点击率预估 / 精排** | `(x_dict, y)`，`y` 为 `(B,)` 二值标签 | `DenseFeature` / `SparseFeature` / `SequenceFeature` | `DataGenerator` 或 `ParquetIterableDataset` | `(B,)` 预测概率；或 `(y_pred, aux_loss)`（如 `DIEN`） | `CTRTrainer`：`BCELoss`、`loss_mode` 辅助损失累加、候选特征批内负采样、ONNX 导出 | [排序模型](/zh/models/ranking) · [排序实战教程](/zh/tutorials/ctr) |
 | **候选召回** | 训练：`(x_dict, y)`；推理：用户侧 `x_dict` 与物品侧 `x_dict` | 用户侧特征列表 + 物品侧特征列表 | `MatchDataGenerator`（输出训练、测试用户、全量物品三路加载器） | 训练期输出匹配分或双塔向量；推理期单塔输出 `(B, D)` 表征 | `MatchTrainer`：Point / Pair / List-wise 三种模式、批内负采样与困难负例挖掘、`inference_embedding`、双塔分拆导出 | [召回模型](/zh/models/matching) · [召回实战教程](/zh/tutorials/retrieval) |
 | **多任务联合学习** | `(x_dict, ys)`，`ys` 为 `(B, T)` 多列标签 | 多任务共享的 `Feature` 列表 | `DataGenerator` | `(B, T)` 各任务预测值（分类经 Sigmoid，回归输出原值） | `MTLTrainer`：多任务混合损失、`ESMM` 全空间监督、UWL 任务损失加权、按指定子任务早停 | [多任务模型](/zh/models/mtl) · [多任务实战教程](/zh/tutorials/pipeline) |
-| **序列生成推荐（HSTU / HLLM）** | `(seq_tokens, seq_positions, seq_time_diffs, targets)` | 模型内置物品词表或预训练物品表征 | `SequenceDataGenerator`（底层 `SeqDataset`） | `(B, L, V)` 全词表 Logits 或序列编码隐状态 | `SeqTrainer`：全序列移位交叉熵 / Sampled Softmax / NCE、FP16 混合精度、梯度累积、分块全库 Top-K 预测 | [生成式模型](/zh/models/generative) |
+| **序列生成推荐（HSTU / 缓存式 HLLM）** | `(seq_tokens, seq_positions, seq_time_diffs, targets)` | 模型内置物品词表或预训练物品表征 | `SequenceDataGenerator`（底层 `SeqDataset`） | `(B, L, V)` 全词表 Logits 或序列编码隐状态 | `SeqTrainer`：全序列移位交叉熵 / Sampled Softmax / NCE、FP16 混合精度、梯度累积、分块全库 Top-K 预测 | [生成式模型](/zh/models/generative) |
 | **语义 ID 生成推荐（RQ-VAE + TIGER）** | 阶段一：`(B, D_emb)` 稠密向量；阶段二：语义 ID Token 序列 | 预提取多模态/文本向量与残差量化离散码本 | `EmbDataset`、`TigerSeqDataset` 与前缀树 `Trie` | 离散语义码本索引 / 束搜索生成下一物品语义 ID | 两阶段独立训练与前缀约束解码（详见生成式模型文档） | [生成式模型](/zh/models/generative) |
 
 ---
@@ -126,7 +126,7 @@ test_auc = trainer.evaluate(trainer.model, test_dl)
 | `torch_rechub.basic.layers` | `EmbeddingLayer`、`InputMask`、`MLP`、`LR`、`FM`、`CrossNetMix`、`ActivationUnit` 等 | 统一查表与掩码池化，以及排序、召回、多任务模型复用的基础神经网络算子 | [特征定义](/zh/core/features) · [API 参考](/zh/api/api) |
 | `torch_rechub.utils.data` | `TorchDataset`、`PredictDataset`、`DataGenerator`、`MatchDataGenerator`、`SequenceDataGenerator`、`pad_sequences`、`df_to_dict` | 内存数据集构建、训练/验证/测试划分、序列滑窗与定长填充等预处理工具 | [数据流水线](/zh/core/data) |
 | `torch_rechub.data` | `ParquetIterableDataset`、`pa_array_to_tensor` | 基于 PyArrow 的多进程文件分片流式读取与列式张量转换 | [数据流水线](/zh/core/data) |
-| `torch_rechub.trainers` | `CTRTrainer`、`MatchTrainer`、`MTLTrainer`、`SeqTrainer` | 四大推荐范式的训练循环、早停持久化、单塔推理、结构图绘制与 ONNX 导出 | [训练与评估](/zh/core/evaluation) |
+| `torch_rechub.trainers` | `CTRTrainer`、`MatchTrainer`、`MTLTrainer`、`SeqTrainer`、`HLLMTrainer` | 四大推荐范式的高层训练循环（早停持久化、单塔推理、结构图绘制与 ONNX 导出），以及面向 `HierarchicalHLLMModel` 的步进训练引擎 `HLLMTrainer` | [训练与评估](/zh/core/evaluation) |
 | `torch_rechub.basic.loss_func` | `RegularizationLoss`、`BPRLoss`、`HingeLoss`、`NCELoss`、`InBatchNCELoss` | Embedding/Dense 分离式 L1/L2 正则化、成对排序损失与对比学习损失 | [训练与评估](/zh/core/evaluation) |
 | `torch_rechub.basic.metric` | `auc_score`、`gauc_score`、`log_loss`、`topk_metrics`、`diversity_score`、`coverage_score`、`novelty_score` | 逐样本校准度、用户分组排序、Top-K 召回准确性及多样性/覆盖率/新颖度评估 | [训练与评估](/zh/core/evaluation) |
 | `torch_rechub.basic.callback` & `tracking` | `EarlyStopper`、`WandbLogger`、`SwanLabLogger`、`TensorBoardXLogger` | 验证指标早停快照管理与多后端实验曲线记录 | [回调函数](/zh/tools/callbacks) · [实验追踪](/zh/tools/tracking) |

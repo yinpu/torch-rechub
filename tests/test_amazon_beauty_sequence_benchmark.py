@@ -221,3 +221,27 @@ def test_sentence_t5_requires_dense_projection(monkeypatch):
     monkeypatch.setattr(hub, "hf_hub_download", missing)
     with pytest.raises(FileNotFoundError, match="2_Dense"):
         _load_dense_projection("sentence-transformers/sentence-t5-base", None, "cpu")
+
+
+def test_beauty_item_tokens_left_pads_and_preserves_zero_padding_row(tmp_path):
+    meta = tmp_path / "meta_Beauty.json"
+    meta.write_text("{'asin': 'B01', 'title': 'One Two Three'}\n{'asin': 'B02', 'title': 'Four'}\n", encoding="utf-8")
+
+    class _DummyTokenizer:
+        pad_token_id = 0
+        eos_token_id = 1
+
+        def __call__(self, texts, truncation=True, max_length=256):
+            return {"input_ids": [[idx + 2 for idx, _ in enumerate(text.split()[:max_length])] for text in texts]}
+
+    pytest.importorskip("transformers")
+    from benchmarks.full_runs._sequence.hierarchical_hllm import item_tokens
+
+    texts, missing = beauty_texts(meta, ["B01", "B02"])
+    assert missing == 0
+    input_ids, mask = item_tokens(texts, _DummyTokenizer())
+    assert input_ids.shape[0] == 3
+    assert mask.shape == input_ids.shape
+    assert not mask[0].any()
+    assert mask[1].any() and mask[2].any()
+    assert mask[1, -1].item() is True and mask[2, -1].item() is True

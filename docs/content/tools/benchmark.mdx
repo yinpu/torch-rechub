@@ -89,7 +89,7 @@ Torch-RecHub provides a configurable benchmark suite (`benchmarks/`) for checkin
 
 ### 6. MovieLens-1M (sequential and generative recommendation) [#_6-movielens-1m-sequential-and-generative-recommendation]
 
-Each user’s last two events serve as validation and test targets. Select by validation NDCG@10 and exclude seen items while retaining the target. The rows average three seeds (2022, 2023, 2024) trained for 10 epochs each. TIGER uses constrained beam search with width 20 and reports only Top-K metrics.
+Each user’s last two events serve as validation and test targets. Select by validation NDCG@10 and exclude seen items while retaining the target. The `HierarchicalHLLM` row comes from a historical run with local changes (seed 2022, 5 epochs). The other rows average three seeds (2022, 2023, 2024) trained for 10 epochs each. TIGER uses constrained beam search with width 20 and reports only Top-K metrics.
 
 <include>/_excerpts/ml1m-sequence.md</include>
 
@@ -172,13 +172,34 @@ Both sequence suites default to SASRec and HSTU. `HLLM` keeps the precomputed it
 
 The output directory contains `suite.md`, a Markdown summary, and `suite.yaml`, a structured record of the software and hardware environment, Git revision, and raw scores.
 
+#### HierarchicalHLLM
+
+`HierarchicalHLLM` trains both decoders from item text and user histories. Supply item metadata and a new output directory. The default uses a pinned TinyLlama-1.1B 3T checkpoint. Use `--checkpoint` to load a local Llama backbone. For Beauty, select `amazon_beauty_sequence` with its reviews file as `--data` and pass `--meta meta_Beauty.json.gz`.
+
+```bash
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --models HierarchicalHLLM \
+    --data /path/to/ml-1m/ratings.dat \
+    --movies /path/to/ml-1m/movies.dat \
+    --output outputs/ml1m_hierarchical_hllm \
+    --device cuda:0 --offload-optimizer
+
+# One GPU per process. Choose a new output directory.
+uv run --extra benchmark --extra generative torchrun --standalone --nproc-per-node=2 \
+    -m benchmarks.full movielens_sequence --models HierarchicalHLLM \
+    --data /path/to/ml-1m/ratings.dat --movies /path/to/ml-1m/movies.dat \
+    --output outputs/ml1m_hierarchical_hllm_multi --device cuda
+```
+
+Optimizer offload requires BF16-capable CUDA and about 15 GiB of host RAM and 8 GiB of temporary disk per process. Tune `--micro-batch-size` and `--item-batch-size` to reduce GPU memory use. Distributed runs support `HierarchicalHLLM` alone and keep a full model and gradients on every rank.
+
 ### 3. Dataset preparation [#_3-dataset-preparation]
 
 | Suite name | Expected input and download | Available models |
 | :--- | :--- | :--- |
 | `movielens` | Use an existing `ml-1m.csv` directly. For raw [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) data, put the three `.dat` files in `examples/matching/data/ml-1m/`. From the repository root run `cd examples/matching`, then `python data/ml-1m/preprocess_ml.py`. The CSV is written next to the input files. | `YoutubeDNN`, `MIND`, `ComirecDR`, `ComirecSA`, `DSSM`, `GRU4Rec`, `NARM`, `STAMP`, `SASRec`, `SINE` |
-| `movielens_sequence` | Raw [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) `ratings.dat` or a previously generated `interactions.csv`. Pass `--item-artifacts` with `movie_id_map.json` and either `item_embeddings.pt` for `HLLM` or `semantic_ids.json` for `TIGER`. | `SASRec`, `HSTU`, `HLLM`, `TIGER` |
-| `amazon_beauty_sequence` | Raw SNAP Amazon 2014 5-core [`reviews_Beauty_5.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz) (or saved `interactions.csv`) paired with [`meta_Beauty.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz). Build `--item-artifacts` with `python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts` for `HLLM` and `TIGER`. | `SASRec`, `HSTU`, `HLLM`, `TIGER` |
+| `movielens_sequence` | Raw [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) `ratings.dat` or a previously generated `interactions.csv`. Pass `--item-artifacts` with `movie_id_map.json` and either `item_embeddings.pt` for `HLLM` or `semantic_ids.json` for `TIGER`. | `SASRec`, `HSTU`, `HLLM`, `TIGER`, `HierarchicalHLLM` |
+| `amazon_beauty_sequence` | Raw SNAP Amazon 2014 5-core [`reviews_Beauty_5.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz) (or saved `interactions.csv`) paired with [`meta_Beauty.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz). Build `--item-artifacts` with `python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts` for `HLLM` and `TIGER`. | `SASRec`, `HSTU`, `HLLM`, `TIGER`, `HierarchicalHLLM` |
 | `criteo` | `criteo.csv` extracted and merged from the [seven-part Criteo archive](https://aistudio.baidu.com/dataset/detail/389642) | `WideDeep`, `DeepFM`, `DCN` |
 | `avazu` | The original [Avazu_x1.zip](https://zenodo.org/records/5700987) containing `train.csv`, `valid.csv`, and `test.csv` | `WideDeep`, `DeepFM`, `DCN` |
 | `amazon` | A complete CSV with `user_id`, `item_id`, `cate_id`, and `time` ([Amazon Electronics](https://aistudio.baidu.com/dataset/detail/355993)) | `DIN` |

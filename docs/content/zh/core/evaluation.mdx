@@ -1,17 +1,22 @@
 ---
 title: "训练与评估"
-description: "Torch-RecHub 四大训练器（CTR / Match / MTL / Seq）、自适应多任务优化、损失函数与推荐评估指标详解"
+description: "Torch-RecHub 四类高层训练器与 HLLMTrainer、自适应多任务优化、损失函数与推荐评估指标详解"
 sidebar: {"label": "训练与评估"}
 ---
 
 <a id="训练与评估"></a>
 
-Torch-RecHub 将不同推荐学习范式的训练循环、负采样逻辑、正则化约束与离线评估解耦到四个专用训练器中，避免编写重复的样板训练代码：
+Torch-RecHub 将不同推荐学习范式的训练循环、负采样逻辑、正则化约束与离线评估解耦到四个高层专用训练器中，另提供面向 `HierarchicalHLLMModel` 的步进训练引擎：
 
 - **`CTRTrainer`**：面向点击率预估与单目标精排模型（如 `DeepFM`、`DCNv2`、`DIN`、`DIEN`）；
 - **`MatchTrainer`**：面向双塔、多兴趣与会话序列召回模型（如 `DSSM`、`YouTubeDNN`、`MIND`、`SASRec`）；
 - **`MTLTrainer`**：面向多目标联合学习模型（如 `SharedBottom`、`ESMM`、`MMOE`、`PLE`、`AITM`）；
-- **`SeqTrainer`**：面向大规模自回归序列推荐模型（`HSTUModel`、`HLLMModel`）。
+- **`SeqTrainer`**：面向大规模自回归序列推荐模型（`HSTUModel` 与离线缓存模式 `HLLMModel`）。
+- **`HLLMTrainer`** 用于端到端联合微调 `HierarchicalHLLMModel`（提供 `backward` / `step` / `train_step` / `item_vectors`，支持分块物品重编码、CPU AdamW 卸载与 `torchrun` 多卡训练）。
+
+**HLLMTrainer 的多卡约定**  使用 `torchrun` 时，先初始化进程组并将每个模型副本移到本进程的设备，再构造训练器。所有进程传入完全相同的全局 `histories`、`labels` 和 `negatives`，训练器按进程切分用户并同步梯度。不要再用 `DistributedSampler` 预切分。一次更新可调用 `train_step`，也可以先调用 `backward` 再调用 `step`。参见[可运行的单步示例](/zh/models/generative#hierarchical-hllm)。
+
+下图和下面的 `fit`、`device`、`gpus` 配置适用于四类高层训练器。
 
 ![训练器生命周期：逐轮监控验证指标，动态更新最优检查点并在结束时自动回滚至最佳权重](/img/diagrams/zh/trainer_lifecycle.svg)
 
@@ -24,7 +29,7 @@ Torch-RecHub 将不同推荐学习范式的训练循环、负采样逻辑、正�
 1. **验证监控与最优权重自动回滚**：
    调用 `fit(train_dl, val_dl)` 后，每轮结束时评估验证集。指标达到新的最佳值时立即保存权重，训练结束时恢复这组权重。`MTLTrainer.fit` 必须传入验证集。`CTRTrainer`、`MatchTrainer` 和 `SeqTrainer` 也支持只传训练集，此时保存最后一轮权重。
 2. **日志打印与实验追踪**：
-   `CTRTrainer`、`MatchTrainer` 和 `MTLTrainer` 的 `fit(..., log_interval=10)` 默认每 10 个 batch 更新一次平均损失，设为 `1` 可逐批查看。`SeqTrainer.fit(train_dl, val_dl)` 使用内置的日志间隔。各训练器都可通过 `model_logger` 接入[实验追踪](/zh/tools/tracking)。
+   `CTRTrainer`、`MatchTrainer` 和 `MTLTrainer` 的 `fit(..., log_interval=10)` 默认每 10 个 batch 更新一次平均损失，设为 `1` 可逐批查看。`SeqTrainer.fit(train_dl, val_dl)` 使用内置的日志间隔。上述四类高层训练器均可通过 `model_logger` 接入[实验追踪](/zh/tools/tracking)；`HLLMTrainer` 为步进级训练引擎（提供 `backward` / `step` / `train_step`），不包含 `fit()` 与 `model_logger`，由调用方在自定义循环中控制调度、日志与检查点保存。
 3. **单卡、多卡与异构加速卡配置**：
    - CPU 或单张加速卡：传入 `device="cpu"`、`device="cuda:0"`（NVIDIA CUDA / AMD ROCm）或 `device="npu:0"`（华为昇腾）；
    - 单机多卡：传入 `device="cuda:0", gpus=[0, 1]` 时，训练器使用 `torch.nn.DataParallel`。保存的权重键带有 `module.` 前缀，加载到未包装的单卡模型时需先去掉该前缀。

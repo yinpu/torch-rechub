@@ -142,5 +142,5 @@ uv run --extra generative python examples/generative/run_hllm_amazon_books.py \
 
 ## 5. GPU memory and scope of the reproduction [#_5-gpu-memory-and-scope-of-the-reproduction]
 
-- **GPU memory.** Full-vocabulary scoring (`nce` or `cross_entropy`) materializes a `[B, L, V]` tensor. With a large vocabulary, switch to `--loss_type sampled_softmax` and use `--d_model` to project the original 2048- or 4096-dimensional text vectors to a smaller dimension before the user Transformer. Enabling `--amp` and `--accumulation_steps` makes training practical on a single 16 GB consumer GPU.
-- **Scope.** The paper initializes the user encoder from a pretrained LLM and fine-tunes it jointly with the item encoder on a large cluster. This implementation focuses on the feature gains and transfer efficiency of combining frozen, pre-extracted LLM item representations with a lightweight causal user Transformer on a single GPU.
+- **GPU memory.** Full-vocabulary scoring (`nce` or `cross_entropy`) materializes a `[B, L, V]` tensor. With a large vocabulary, switch to `--loss_type sampled_softmax` and use `--d_model` to project the original 2048- or 4096-dimensional text vectors to a smaller dimension before the user Transformer. Enabling `--amp` and `--accumulation_steps` can reduce peak memory use.
+- **End-to-end training.** To update both decoders, see the [HierarchicalHLLMModel example](/models/generative#hierarchical-hllm) and [benchmark commands](/tools/benchmark).

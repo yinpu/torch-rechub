@@ -9,6 +9,7 @@ import torch
 import torch.nn.functional as F
 import yaml
 
+from benchmarks.full_runs._distributed import is_primary, supports_bf16, world_size
 from benchmarks.full_runs._sequence.artifacts import read_item_artifacts, sha256
 from benchmarks.full_runs._sequence.data import Interactions, training_sequences
 from benchmarks.full_runs._sequence.evaluation import rank_catalog, ranking_metrics
@@ -24,6 +25,7 @@ class SequenceBenchmarkConfig:
     name: str
     load_events: Callable
     item_feature: str
+    text_loader: Callable
     history: int
     batch_size: int
     embed_dim: int
@@ -42,8 +44,8 @@ class SequenceBenchmarkConfig:
     def dataset(self, path, device, split_path=None):
         return Interactions(self.load_events(path), device, item_feature=self.item_feature, history=self.history, split_path=split_path if path != split_path else None)
 
-    def run(self, data, output, models, device, epochs=None, item_artifacts=None, tiger_epochs=None):
-        return run_comparison(self, data, output, models, device, epochs, item_artifacts, tiger_epochs=tiger_epochs)
+    def run(self, data, output, models, device, epochs=None, item_artifacts=None, tiger_epochs=None, hierarchical_hllm=None):
+        return run_comparison(self, data, output, models, device, epochs, item_artifacts, tiger_epochs=tiger_epochs, hierarchical_hllm=hierarchical_hllm)
 
 
 def _model(cfg, name, vocab_size, item_embeddings=None):
@@ -176,7 +178,11 @@ def _run_trial(cfg, name, dataset, training, directory, epochs, seed, mixed_prec
     return {"seed": seed, "parameters": sum(p.numel() for p in model.parameters()), "best_epoch": best_epoch, "history": history, "test": metrics}
 
 
-def run_comparison(cfg, data, output, models, device, epochs, item_artifacts, *, tiger_epochs=None):
+def run_comparison(cfg, data, output, models, device, epochs, item_artifacts, *, tiger_epochs=None, hierarchical_hllm=None):
+    if "HierarchicalHLLM" in models and hierarchical_hllm is None:
+        raise ValueError("HierarchicalHLLM needs item metadata and training settings.")
+    if world_size() > 1 and list(models) != ["HierarchicalHLLM"]:
+        raise ValueError("Distributed runs require HierarchicalHLLM alone.")
     device = torch.device(device)
     if tiger_epochs is not None:
         tiger_run_epochs = tiger_epochs
@@ -185,7 +191,8 @@ def run_comparison(cfg, data, output, models, device, epochs, item_artifacts, *,
     else:
         tiger_run_epochs = cfg.tiger_epochs if cfg.tiger_epochs is not None else cfg.epochs
     epochs = cfg.epochs if epochs is None else epochs
-    split_path = output / "interactions.csv"
+    primary = is_primary()
+    split_path = output / "interactions.csv" if primary else None
     dataset = cfg.dataset(data, device, split_path)
     training = training_sequences(dataset)
     item_embeddings = semantic_ids = None
@@ -193,15 +200,14 @@ def run_comparison(cfg, data, output, models, device, epochs, item_artifacts, *,
         item_embeddings, semantic_ids, fingerprints = read_item_artifacts(item_artifacts, dataset, models)
     hardware = "CPU"
     native_bf16 = False
-    mixed_precision = False
+    mixed_precision = supports_bf16(device)
     if device.type == "cuda":
         hardware = torch.cuda.get_device_name(device)
         with torch.cuda.device(device):
-            mixed_precision = torch.cuda.is_bf16_supported()
             native_bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
     protocol = {
-        "source_sha256": sha256(data),
-        "split_sha256": sha256(split_path),
+        "source_sha256": sha256(data) if primary else None,
+        "split_sha256": sha256(split_path) if primary else None,
         "interactions": dataset.item.numel(),
         "users": dataset.n_users,
         "items": dataset.n_items,
@@ -220,10 +226,14 @@ def run_comparison(cfg, data, output, models, device, epochs, item_artifacts, *,
     budgets = dict.fromkeys(models, epochs)
     if "TIGER" in budgets:
         budgets["TIGER"] = tiger_run_epochs
+    if "HierarchicalHLLM" in budgets:
+        budgets["HierarchicalHLLM"] = hierarchical_hllm.epochs
+        protocol["hierarchical_hllm"] = {"seeds": [hierarchical_hllm.seed], "epochs_per_seed": hierarchical_hllm.epochs, "world_size": world_size()}
     protocol["epochs_by_model"] = budgets
     if len(set(budgets.values())) == 1:
         protocol["epochs_per_seed"] = next(iter(budgets.values()))
-    protocol["seeds"] = list(cfg.seeds)
+    if any(name != "HierarchicalHLLM" for name in models):
+        protocol["seeds"] = list(cfg.seeds)
     protocol["optimizer"] = "AdamW"
     if {"SASRec", "HSTU", "HLLM"}.intersection(models):
         protocol.update(
@@ -254,15 +264,23 @@ def run_comparison(cfg, data, output, models, device, epochs, item_artifacts, *,
             eval_interval=cfg.tiger_eval_interval,
         )
         protocol["tiger"] = {**tiger.protocol, "epochs_per_seed": tiger_run_epochs}
-    print(f"{cfg.name} users={dataset.n_users:,}, items={dataset.n_items:,}, history={cfg.history}, training sequences={training[0].size(0):,}, training targets={len(dataset.train):,}", flush=True)
+    if primary:
+        print(f"{cfg.name} users={dataset.n_users:,}, items={dataset.n_items:,}, history={cfg.history}, training sequences={training[0].size(0):,}, training targets={len(dataset.train):,}", flush=True)
     results = {}
     for name in models:
         trials = []
         protocol["models"][name] = trials
-        for seed in cfg.seeds:
+        seeds = (hierarchical_hllm.seed,) if name == "HierarchicalHLLM" else cfg.seeds
+        for seed in seeds:
             directory = output / name / str(seed)
             if name == "TIGER":
                 trial = tiger.run(training, directory, tiger_run_epochs, seed, mixed_precision)
+            elif name == "HierarchicalHLLM":
+                from benchmarks.full_runs._sequence.hierarchical_hllm import run_trial
+
+                trial = run_trial(dataset, training, directory, hierarchical_hllm, protocol["split_sha256"], mixed_precision, cfg.text_loader)
+                if not primary:
+                    return {}
             else:
                 trial = _run_trial(cfg, name, dataset, training, directory, epochs, seed, mixed_precision, item_embeddings)
             precision = tiger.protocol["precision"] if name == "TIGER" else ("bf16 autocast" if mixed_precision else "float32")

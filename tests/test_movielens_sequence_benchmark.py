@@ -1,5 +1,6 @@
 """Regression checks for MovieLens splits and full-catalog ranking."""
 
+import json
 from dataclasses import replace
 
 import pandas as pd
@@ -140,7 +141,6 @@ def test_full_cli_scopes_sequence_options():
 
 
 def test_movie_artifacts_follow_sorted_catalog_and_reference_recipe(tmp_path, monkeypatch):
-    import json
     import sys
 
     from benchmarks.full_runs._sequence import artifacts
@@ -189,3 +189,77 @@ def test_movie_artifacts_follow_sorted_catalog_and_reference_recipe(tmp_path, mo
     movies.write_text("10::Only::A\n")
     with pytest.raises(ValueError, match="missing 3 IDs"):
         main()
+
+
+@pytest.mark.parametrize("dataset,with_embeddings", [("movielens_sequence", False), ("amazon_beauty_sequence", False), ("movielens_sequence", True)])
+def test_hierarchical_sequence_cli_with_local_llama(tmp_path, dataset, with_embeddings):
+    pytest.importorskip("accelerate")
+    pytest.importorskip("transformers")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import LlamaConfig, LlamaModel, PreTrainedTokenizerFast
+
+    from benchmarks.full import main
+
+    checkpoint = tmp_path / "llama"
+    model = LlamaModel(LlamaConfig(vocab_size=12, hidden_size=16, intermediate_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2))
+    model.save_pretrained(checkpoint)
+    backend = Tokenizer(WordLevel({"<pad>": 0, "<unk>": 1, **{str(i): i + 1 for i in range(1, 7)}}, unk_token="<unk>"))
+    backend.pre_tokenizer = Whitespace()
+    PreTrainedTokenizerFast(tokenizer_object=backend, pad_token="<pad>", unk_token="<unk>").save_pretrained(checkpoint)
+    events = [(user, (user + step) % 6 + 1, step) for user in (1, 2) for step in range(5)]
+    metadata = tmp_path / "metadata"
+    if dataset == "movielens_sequence":
+        data = tmp_path / "ratings.dat"
+        data.write_text("".join(f"{user}::{item}::5::{step}\n" for user, item, step in events))
+        metadata.write_text("".join(f"{i}::Film {i}::Drama\n" for i in range(1, 7)))
+        flag = "--movies"
+    else:
+        data = tmp_path / "interactions.csv"
+        data.write_text("user_id,item_id,timestamp\n" + "".join(f"U{user},B{item},{step}\n" for user, item, step in events))
+        metadata.write_text("".join(f'{{"asin":"B{i}","title":"Item {i}"}}\n' for i in range(1, 7)))
+        flag = "--meta"
+    output = tmp_path / "results"
+    models = ["HierarchicalHLLM"]
+    args = [dataset, "--data", str(data), flag, str(metadata), "--checkpoint", str(checkpoint), "--output", str(output), "--device", "cpu"]
+    args.extend(["--micro-batch-size", "1", "--item-batch-size", "2", "--negatives", "4", "--epochs", "1"])
+    if with_embeddings:
+        models.append("HLLM")
+        (tmp_path / "movie_id_map.json").write_text(json.dumps({str(i): i for i in range(1, 7)}))
+        torch.save(torch.cat([torch.zeros(1, 8), torch.randn(6, 8)]), tmp_path / "item_embeddings.pt")
+        args.extend(["--item-artifacts", str(tmp_path)])
+    main([*args, "--models", *models])
+    protocol = yaml.safe_load((output / "protocol.yaml").read_text())
+    assert protocol["precision_by_model"] == dict.fromkeys(models, "float32")
+    assert protocol["epochs_by_model"] == dict.fromkeys(models, 1)
+    if with_embeddings:
+        assert [trial["seed"] for trial in protocol["models"]["HLLM"]] == [2022, 2023, 2024]
+        assert len(protocol["models"]["HierarchicalHLLM"]) == 1
+    assert protocol["models"]["HierarchicalHLLM"][0]["best_epoch"] == 1
+    trial = yaml.safe_load((output / "HierarchicalHLLM/2022/protocol.yaml").read_text())
+    assert trial["model"] == "HierarchicalHLLM"
+    assert trial["micro_batch_size"] == 1 and trial["item_batch_size"] == 2 and trial["negatives"] == 4
+    assert trial["missing_metadata_items"] == 0
+    assert trial["train_targets"] == 4
+    assert trial["test"] == yaml.safe_load((output / "suite.yaml").read_text())["metrics"]["HierarchicalHLLM"]
+
+
+@pytest.mark.parametrize("dataset,flag", [("movielens_sequence", "--movies"), ("amazon_beauty_sequence", "--meta")])
+def test_hllm_options_are_scoped_to_model_and_dataset(tmp_path, dataset, flag, capsys):
+    from benchmarks.full import main
+
+    args = [dataset, "--data", str(tmp_path), "--device", "cpu"]
+    with pytest.raises(SystemExit):
+        main(args + ["--models", "HierarchicalHLLM"])
+    assert flag in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(args + ["--models", "HLLM"])
+    assert "--item-artifacts" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(args + ["--models", "HLLM", "--item-artifacts", str(tmp_path), flag, "metadata"])
+    assert "--models HierarchicalHLLM" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        main(args + ["--models", "HSTU", flag, "metadata"])
+    with pytest.raises(SystemExit):
+        main(args + ["--models", "HSTU", "--micro-batch-size", "2"])

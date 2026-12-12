@@ -9,12 +9,14 @@ movielens_sequence:
   path: examples/generative/data/ml-1m/ratings.dat
   models: [SASRec, HSTU]
   epochs: 10
+  hierarchical_hllm_epochs: 5
 
 amazon_beauty_sequence:
   path: data/amazon-beauty/reviews_Beauty_5.json.gz
   models: [SASRec, HSTU]
   epochs: 50
   tiger_epochs: 100
+  hierarchical_hllm_epochs: 5
 
 criteo:
   path: data/criteo/criteo.csv
