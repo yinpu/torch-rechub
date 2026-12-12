@@ -10,6 +10,7 @@ on:
       - 'package.json'
       - 'package-lock.json'
       - 'CHANGELOG.md'
+      - 'benchmarks/FULL_RESULTS.md'
       - '.github/workflows/deploy.yml'
 
 jobs:

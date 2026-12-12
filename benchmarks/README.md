@@ -33,6 +33,17 @@ WideDeep、DeepFM 和 DCN 使用同一训练、验证与测试切分，均训练
 
 其他数据集的模型对照、指标定义和复现命令见[中文 Benchmark 文档](../docs/content/zh/tools/benchmark.mdx)和[全量结果表](./FULL_RESULTS.md)。
 
+## 序列与生成式推荐
+
+从仓库根目录运行。两个套件默认比较 SASRec 和 HSTU。以下命令用 CPU 训练一轮，检查数据格式和评估流程。
+
+```bash
+uv run --extra benchmark python -m benchmarks.full movielens_sequence --data /path/to/ml-1m/ratings.dat --epochs 1 --device cpu
+uv run --extra benchmark python -m benchmarks.full amazon_beauty_sequence --data /path/to/reviews_Beauty_5.json.gz --epochs 1 --device cpu
+```
+
+按[复现指南](../docs/content/zh/tools/benchmark.mdx)生成与物品 ID 对齐的预计算向量（`HLLM`）或语义 ID（`TIGER`）。参阅[切分与评估规则](./BENCHMARK_DESIGN.md)和[完整指标与输入哈希](./FULL_RESULTS.md)。
+
 ## 用自己的数据比较模型
 
 从仓库根目录运行。先按设备安装 PyTorch，再安装实验依赖。Criteo 和 AliExpress 的全量模板使用 PyArrow，需要加上 `--extra bigdata`。

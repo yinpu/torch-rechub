@@ -1,12 +1,12 @@
 ---
 title: "Benchmark 基准评测"
-description: "Torch-RecHub 在五大公开全量数据集上的标准化评测协议、对比结果与一键复现指南"
+description: "Torch-RecHub 在公开全量数据集（含序列与生成式推荐）上的标准化评测协议、对比结果与复现指南"
 sidebar: {"label": "Benchmark"}
 ---
 
 <a id="benchmark-基准评测"></a>
 
-为验证框架内置模型在真实工业规模数据上的收敛精度与实现正确性，Torch-RecHub 提供了声明式基准评测套件（`benchmarks/`）。本页汇报的所有全量实验均在单张 **NVIDIA RTX 5080（16 GB）** 上使用统一随机种子（`seed=2022`）完成训练，同一数据集下的参评模型严格共享一致的数据划分与训练轮数，表格汇报的均为验证集选优权重在独立测试集上的最终指标。
+为验证框架内置模型在真实工业规模数据上的收敛精度与实现正确性，Torch-RecHub 提供了声明式基准评测套件（`benchmarks/`）。除个别小节另有说明外，本页汇报的全量实验均在单张 **NVIDIA RTX 5080（16 GB）** 上使用统一随机种子（`seed=2022`）完成训练，各组模型共享数据切分，具体训练预算见各节，表格汇报的均为验证集选优权重在独立测试集上的最终指标。
 
 ---
 
@@ -87,6 +87,22 @@ sidebar: {"label": "Benchmark"}
 
 ---
 
+### 6. MovieLens-1M（序列与生成式推荐） [#_6-movielens-1m-序列与生成式推荐]
+
+每位用户最后两次交互分别用于验证和测试。按验证集 NDCG@10 选权重，测试时过滤已见物品并保留当前目标。下表各行是三个种子（2022、2023、2024）各训练 10 轮的均值。TIGER 使用 20 路受限束搜索，只报告 Top-K 指标。
+
+<include>/_excerpts/ml1m-sequence.md</include>
+
+---
+
+### 7. Amazon-Beauty（序列与生成式推荐） [#_7-amazon-beauty-序列与生成式推荐]
+
+Amazon Reviews 2014 Beauty 5-core 沿用相同的留一法和三个种子，在 NVIDIA L4 上运行。SASRec、HSTU 和 HLLM 各训练 50 轮。TIGER 训练 100 轮，每 10 轮验证一次。不同模型的历史窗口、损失和训练预算有差异。
+
+<include>/_excerpts/beauty-sequence.md</include>
+
+---
+
 ## 全量基准复现与自定义数据集评测
 
 ### 1. 安装依赖 [#_1-安装依赖]
@@ -120,7 +136,39 @@ uv run python -m benchmarks.full census \
     --models MMOE PLE \
     --epochs 10 \
     --output benchmark_results/census_10
+
+# 用 MovieLens 的电影标题与题材生成 MiniLM 向量和 RQ-VAE 语义 ID
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
+uv run --extra benchmark --extra generative python -m benchmarks.full_runs.movielens_sequence.artifacts \
+    --data /path/to/ml-1m/ratings.dat \
+    --movies /path/to/ml-1m/movies.dat \
+    --output /path/to/movie-artifacts \
+    --device cuda:0
+
+# 复现 MovieLens-1M 序列与生成式模型（SASRec / HSTU / HLLM / TIGER）
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --data /path/to/ml-1m/ratings.dat \
+    --models SASRec HSTU HLLM TIGER \
+    --item-artifacts /path/to/movie-artifacts \
+    --device cuda:0
+
+# 生成对齐的 Amazon-Beauty Sentence-T5 文本向量与 RQ-VAE 语义 ID，再运行 4 模型受控对比
+uv run --extra benchmark --extra generative python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts \
+    --data /path/to/reviews_Beauty_5.json.gz \
+    --meta /path/to/meta_Beauty.json.gz \
+    --output /path/to/beauty-artifacts \
+    --device cuda:0
+
+uv run --extra benchmark --extra generative python -m benchmarks.full amazon_beauty_sequence \
+    --data /path/to/reviews_Beauty_5.json.gz \
+    --models SASRec HSTU HLLM TIGER \
+    --item-artifacts /path/to/beauty-artifacts \
+    --device cuda:0
 ```
+
+两个序列套件默认运行 SASRec 和 HSTU。`HLLM` 冻结预计算的物品向量，训练投影层和用户编码器。只跑 HLLM 时，给生成物品向量的命令加上 `--embeddings-only` 即可跳过 RQ-VAE 训练。生成物品表征时，`artifacts_protocol.yaml` 记录文本编码器、量化配置与哈希。MovieLens 参考实验使用 4 个 CPU 线程，线程数和依赖版本会影响聚类结果。`embedding_tensor_sha256` 可用于核对张量内容，避免序列化文件名影响文件哈希。
+
+`--epochs` 会覆盖所有已选模型的训练轮数。`protocol.yaml` 中的 `epochs_by_model` 记录实际配置，另有各个种子的验证选优记录。
 
 运行完成后，输出目录下将自动生成 Markdown 汇总表 `suite.md` 与记录完整软硬件环境、Git 版本及原始分数的结构化归档文件 `suite.yaml`。
 
@@ -129,6 +177,8 @@ uv run python -m benchmarks.full census \
 | 套件标识 | 数据集路径格式要求与获取地址 | 支持切换的内置模型 |
 | :--- | :--- | :--- |
 | `movielens` | 已有 `ml-1m.csv` 可直接使用。使用 [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) 原始数据时，将三份 `.dat` 文件放在 `examples/matching/data/ml-1m/` 下。从仓库根目录先执行 `cd examples/matching`，再执行 `python data/ml-1m/preprocess_ml.py`，CSV 会生成在这三份文件所在的目录。 | `YoutubeDNN`、`MIND`、`ComirecDR`、`ComirecSA`、`DSSM`、`GRU4Rec`、`NARM`、`STAMP`、`SASRec`、`SINE` |
+| `movielens_sequence` | [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) 原始 `ratings.dat` 或已生成的 `interactions.csv`；`--item-artifacts` 目录中需包含 `movie_id_map.json`，以及 `HLLM` 所需的 `item_embeddings.pt` 或 `TIGER` 所需的 `semantic_ids.json`。 | `SASRec`、`HSTU`、`HLLM`、`TIGER` |
+| `amazon_beauty_sequence` | SNAP Amazon 2014 5-core 原始 [`reviews_Beauty_5.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz)（或已保存的 `interactions.csv`）配合 [`meta_Beauty.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz)；先通过 `python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts` 生成 `--item-artifacts` 供 `HLLM` / `TIGER` 使用。 | `SASRec`、`HSTU`、`HLLM`、`TIGER` |
 | `criteo` | 下载 [Criteo 7 分卷压缩包](https://aistudio.baidu.com/dataset/detail/389642) 解压合并后的 `criteo.csv` | `WideDeep`、`DeepFM`、`DCN` |
 | `avazu` | 包含 `train.csv`、`valid.csv`、`test.csv` 的原始压缩包 [Avazu_x1.zip](https://zenodo.org/records/5700987) | `WideDeep`、`DeepFM`、`DCN` |
 | `amazon` | 包含 `user_id`、`item_id`、`cate_id`、`time` 四列的完整 CSV（[Amazon Electronics](https://aistudio.baidu.com/dataset/detail/355993)） | `DIN` |

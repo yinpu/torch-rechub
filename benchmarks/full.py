@@ -11,6 +11,8 @@ CONFIG = Path(__file__).parent / "configs" / "full.yaml"
 # yapf: disable
 SUPPORTED_MODELS = {
     "movielens": ("YoutubeDNN", "MIND", "ComirecDR", "ComirecSA", "DSSM", "GRU4Rec", "NARM", "STAMP", "SASRec", "SINE"),
+    "movielens_sequence": ("SASRec", "HSTU", "HLLM", "TIGER"),
+    "amazon_beauty_sequence": ("SASRec", "HSTU", "HLLM", "TIGER"),
     "criteo": ("WideDeep", "DeepFM", "DCN"),
     "avazu": ("WideDeep", "DeepFM", "DCN"),
     "amazon": ("DIN",),
@@ -21,17 +23,27 @@ SUPPORTED_MODELS = {
 # yapf: enable
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("dataset", choices=SUPPORTED_MODELS)
-    parser.add_argument("--config", type=Path, default=CONFIG, help="YAML file with data paths and model lists.")
-    parser.add_argument("--data", type=Path, help="Override the selected dataset's path.")
-    parser.add_argument("--models", nargs="+", help="Run only the named models, in this order.")
-    parser.add_argument("--epochs", type=int, help="Train for this many epochs and restore the best validation checkpoint.")
-    parser.add_argument("--device", default="cuda:0")
-    parser.add_argument("--output", type=Path, help="Directory for this comparison and its checkpoints.")
-    args = parser.parse_args()
+def _parse_args(argv):
+    # Allow global options before or after the dataset, without losing earlier values.
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("--config", type=Path, help="YAML file with data paths and model lists.")
+    common.add_argument("--data", type=Path, help="Override the selected dataset's path.")
+    common.add_argument("--models", nargs="+", help="Run only the named models, in this order.")
+    common.add_argument("--epochs", type=int, help="Override the training budget for every selected model.")
+    common.add_argument("--device", help="Training device (default: cuda:0).")
+    common.add_argument("--output", type=Path, help="Directory for this comparison and its checkpoints.")
+    parser = argparse.ArgumentParser(description=__doc__, parents=[common])
+    datasets = parser.add_subparsers(dest="dataset", required=True)
+    for name, models in SUPPORTED_MODELS.items():
+        command = datasets.add_parser(name, parents=[common], help=", ".join(models))
+        if name.endswith("_sequence"):
+            command.add_argument("--item-artifacts", type=Path, help="Item map with embeddings for HLLM or semantic IDs for TIGER.")
+    defaults = argparse.Namespace(config=CONFIG, data=None, models=None, epochs=None, device="cuda:0", output=None)
+    return parser, parser.parse_args(argv, namespace=defaults)
 
+
+def main(argv=None):
+    parser, args = _parse_args(argv)
     with args.config.open(encoding="utf-8") as source:
         config = yaml.safe_load(source)[args.dataset]
     data = (args.data or Path(config["path"])).resolve()
@@ -51,8 +63,6 @@ def main():
     if epochs is not None and (type(epochs) is not int or epochs < 1):
         parser.error("epochs must be a positive integer")
 
-    output = args.output or Path("benchmark_results") / "full" / args.dataset
-    output.mkdir(parents=True, exist_ok=True)
     try:
         experiment = importlib.import_module(f"benchmarks.full_runs.{args.dataset}")
     except ModuleNotFoundError as exc:
@@ -61,10 +71,27 @@ def main():
         raise
     from benchmarks.runner import collect_run_metadata
 
+    options = {}
+    report_epochs = epochs
+    if args.dataset.endswith("_sequence"):
+        if {"HLLM", "TIGER"}.intersection(models) and args.item_artifacts is None:
+            parser.error("HLLM and TIGER require --item-artifacts.")
+        options["item_artifacts"] = args.item_artifacts
+        epochs = experiment.BENCHMARK.epochs if epochs is None else epochs
+        budgets = dict.fromkeys(models, epochs)
+        if "TIGER" in models:
+            tiger_epochs = args.epochs or config.get("tiger_epochs", experiment.BENCHMARK.tiger_epochs or epochs)
+            if type(tiger_epochs) is not int or tiger_epochs < 1:
+                parser.error("tiger_epochs must be a positive integer")
+            options["tiger_epochs"] = budgets["TIGER"] = tiger_epochs
+        report_epochs = next(iter(budgets.values())) if len(set(budgets.values())) == 1 else None
+
+    output = args.output or Path("benchmark_results") / "full" / args.dataset
+    output.mkdir(parents=True, exist_ok=True)
     metadata = collect_run_metadata()
-    metrics = experiment.run(data, output.resolve(), models, args.device, epochs=epochs)
-    if epochs is not None:
-        metadata["epochs"] = epochs
+    metrics = experiment.run(data, output.resolve(), models, args.device, epochs=epochs, **options)
+    if report_epochs is not None:
+        metadata["epochs"] = report_epochs
     result = {"dataset": args.dataset, "path": str(data), "device": args.device, "run": metadata, "metrics": metrics}
     _write_report(output, result)
 

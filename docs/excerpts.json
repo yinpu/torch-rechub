@@ -1,6 +1,8 @@
 {
   "out": "content/_excerpts",
   "excerpts": {
-    "changelog.md": "../CHANGELOG.md:2:"
+    "changelog.md": "../CHANGELOG.md:2:",
+    "ml1m-sequence.md": "../benchmarks/FULL_RESULTS.md:ml1m_sequence",
+    "beauty-sequence.md": "../benchmarks/FULL_RESULTS.md:beauty_sequence"
   }
 }

@@ -1,0 +1,273 @@
+"""Common training protocol for chronological next-item benchmarks."""
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from statistics import mean
+
+import torch
+import torch.nn.functional as F
+import yaml
+
+from benchmarks.full_runs._sequence.artifacts import read_item_artifacts, sha256
+from benchmarks.full_runs._sequence.data import Interactions, training_sequences
+from benchmarks.full_runs._sequence.evaluation import rank_catalog, ranking_metrics
+from torch_rechub.basic.features import SequenceFeature
+from torch_rechub.models.generative import HLLMModel, HSTUModel
+from torch_rechub.models.matching import SASRec
+
+
+@dataclass(frozen=True)
+class SequenceBenchmarkConfig:
+    """Dataset-specific input adapters and budgets for a shared sequence run."""
+
+    name: str
+    load_events: Callable
+    item_feature: str
+    history: int
+    batch_size: int
+    embed_dim: int
+    dropout: float
+    epochs: int
+    tiger_eval_batch_size: int
+    tiger_epochs: int | None = None
+    tiger_eval_interval: int = 1
+    seeds: tuple[int, ...] = (2022, 2023, 2024)
+    layers: int = 2
+    heads: int = 2
+    temperature: float = 0.1
+    learning_rate: float = 1e-3
+    weight_decay: float = 1e-5
+
+    def dataset(self, path, device, split_path=None):
+        return Interactions(self.load_events(path), device, item_feature=self.item_feature, history=self.history, split_path=split_path if path != split_path else None)
+
+    def run(self, data, output, models, device, epochs=None, item_artifacts=None, tiger_epochs=None):
+        return run_comparison(self, data, output, models, device, epochs, item_artifacts, tiger_epochs=tiger_epochs)
+
+
+def _model(cfg, name, vocab_size, item_embeddings=None):
+    if name == "SASRec":
+        history = SequenceFeature("hist_" + cfg.item_feature, vocab_size, cfg.embed_dim, pooling="concat", padding_idx=0)
+        return SASRec([history], max_len=cfg.history, dropout_rate=cfg.dropout, num_blocks=cfg.layers, num_heads=cfg.heads)
+    if name == "HSTU":
+        return HSTUModel(
+            vocab_size=vocab_size,
+            d_model=cfg.embed_dim,
+            n_heads=cfg.heads,
+            n_layers=cfg.layers,
+            dqk=cfg.embed_dim // cfg.heads,
+            dv=cfg.embed_dim // cfg.heads,
+            max_seq_len=cfg.history,
+            dropout=cfg.dropout,
+            use_time_embedding=False,
+            use_output_bias=False,
+            scale_input_embedding=True,
+        )
+    if name == "HLLM":
+        return HLLMModel(
+            item_embeddings=item_embeddings,
+            vocab_size=vocab_size,
+            d_model=cfg.embed_dim,
+            n_heads=cfg.heads,
+            n_layers=cfg.layers,
+            max_seq_len=cfg.history,
+            dropout=cfg.dropout,
+            use_time_embedding=False,
+            temperature=cfg.temperature,
+            project_items=True,
+        )
+    raise ValueError(f"Unsupported sequence model: {name}")
+
+
+def _embedding_weights(model):
+    if isinstance(model, SASRec):
+        return model.item_emb.embed_dict[model.features[0].name].weight, model.position_emb.weight
+    return model.token_embedding.weight, model.position_embedding.weight
+
+
+@torch.no_grad()
+def _initialize_embeddings(model, seed):
+    items, positions = _embedding_weights(model)
+    generator = torch.Generator().manual_seed(seed)
+    torch.nn.init.xavier_uniform_(items, generator=generator)
+    torch.nn.init.xavier_uniform_(positions, generator=generator)
+    items[0].zero_()
+
+
+def _encode(model, history):
+    if isinstance(model, SASRec):
+        features = {model.features[0].name: history}
+        sequence_embeddings = model.item_emb(features, model.features)[:, 0]
+        return model.seq_forward(features, sequence_embeddings)
+    return model.encode(history)
+
+
+def _scores(cfg, model, states):
+    if isinstance(model, HLLMModel):
+        return model.score_items(states)[..., 1:]
+    items, _ = _embedding_weights(model)
+    return F.linear(F.normalize(states.float()), F.normalize(items[1:].float())) / cfg.temperature
+
+
+@torch.no_grad()
+def _evaluate(cfg, model, data, rows, seen):
+    model.eval()
+    device = data.item.device
+    item_ids = torch.arange(1, data.n_items + 1, device=device)
+    ranks, aucs = [], []
+    for begin in range(0, len(rows), cfg.batch_size):
+        end = begin + cfg.batch_size
+        features = data.features(torch.as_tensor(rows[begin:end], device=device))
+        states = _encode(model, features[data.history_feature])[:, -1]
+        scores = _scores(cfg, model, states)
+        rank, auc = rank_catalog(scores, features[cfg.item_feature], item_ids, seen[begin:end])
+        ranks.append(rank)
+        aucs.append(auc)
+    return ranking_metrics(ranks, aucs)
+
+
+def _train_epoch(cfg, model, histories, targets, num_targets, optimizer, generator, mixed_precision):
+    model.train()
+    device = histories.device
+    order = torch.randperm(len(histories), generator=generator).to(device)
+    loss_sum = torch.zeros((), device=device)
+    for rows in order.split(cfg.batch_size):
+        optimizer.zero_grad(set_to_none=True)
+        labels = targets[rows]
+        valid = labels.ne(0)
+        labels = labels[valid] - 1
+        with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=mixed_precision):
+            states = _encode(model, histories[rows])
+            scores = _scores(cfg, model, states[valid])
+        loss = F.cross_entropy(scores.float(), labels)
+        loss.backward()
+        optimizer.step()
+        loss_sum += loss.detach() * labels.numel()
+    return loss_sum.item() / num_targets
+
+
+def _run_trial(cfg, name, dataset, training, directory, epochs, seed, mixed_precision, item_embeddings=None):
+    torch.manual_seed(seed)
+    model = _model(cfg, name, dataset.n_items + 1, item_embeddings)
+    if name != "HLLM":
+        _initialize_embeddings(model, seed)
+    device = dataset.item.device
+    model.to(device)
+    generator = torch.Generator().manual_seed(seed)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+    directory.mkdir(parents=True, exist_ok=True)
+    checkpoint = directory / "model.pth"
+    best_score, best_epoch = -float("inf"), 0
+    history = []
+    for epoch in range(1, epochs + 1):
+        start = time.perf_counter()
+        loss = _train_epoch(cfg, model, *training, len(dataset.train), optimizer, generator, mixed_precision)
+        score = _evaluate(cfg, model, dataset, dataset.valid, dataset.valid_seen)["NDCG@10"]
+        seconds = time.perf_counter() - start
+        history.append({"epoch": epoch, "train_loss": loss, "validation_ndcg_at_10": score, "seconds": seconds})
+        print(f"{name} seed={seed} epoch {epoch}/{epochs}: loss={loss:.6f}, validation NDCG@10={score:.6f}, {seconds:.1f}s", flush=True)
+        if score > best_score:
+            best_score, best_epoch = score, epoch
+            torch.save(model.state_dict(), checkpoint)
+    model.load_state_dict(torch.load(checkpoint, map_location=device, weights_only=True))
+    metrics = _evaluate(cfg, model, dataset, dataset.test, dataset.test_seen)
+    print(f"{name} seed={seed} test: {metrics}", flush=True)
+    return {"seed": seed, "parameters": sum(p.numel() for p in model.parameters()), "best_epoch": best_epoch, "history": history, "test": metrics}
+
+
+def run_comparison(cfg, data, output, models, device, epochs, item_artifacts, *, tiger_epochs=None):
+    device = torch.device(device)
+    if tiger_epochs is not None:
+        tiger_run_epochs = tiger_epochs
+    elif epochs is not None:
+        tiger_run_epochs = epochs
+    else:
+        tiger_run_epochs = cfg.tiger_epochs if cfg.tiger_epochs is not None else cfg.epochs
+    epochs = cfg.epochs if epochs is None else epochs
+    split_path = output / "interactions.csv"
+    dataset = cfg.dataset(data, device, split_path)
+    training = training_sequences(dataset)
+    item_embeddings = semantic_ids = None
+    if {"HLLM", "TIGER"}.intersection(models):
+        item_embeddings, semantic_ids, fingerprints = read_item_artifacts(item_artifacts, dataset, models)
+    hardware = "CPU"
+    native_bf16 = False
+    mixed_precision = False
+    if device.type == "cuda":
+        hardware = torch.cuda.get_device_name(device)
+        with torch.cuda.device(device):
+            mixed_precision = torch.cuda.is_bf16_supported()
+            native_bf16 = torch.cuda.is_bf16_supported(including_emulation=False)
+    protocol = {
+        "source_sha256": sha256(data),
+        "split_sha256": sha256(split_path),
+        "interactions": dataset.item.numel(),
+        "users": dataset.n_users,
+        "items": dataset.n_items,
+        "training_sampling": "user_sequence",
+        "train_sequences": training[0].size(0),
+        "train_targets": len(dataset.train),
+        "validation_targets": len(dataset.valid),
+        "test_targets": len(dataset.test),
+        "history": cfg.history,
+        "hardware": hardware,
+        "precision_by_model": {},
+        "native_bf16": native_bf16,
+        "selection_metric": "NDCG@10",
+        "models": {},
+    }
+    budgets = dict.fromkeys(models, epochs)
+    if "TIGER" in budgets:
+        budgets["TIGER"] = tiger_run_epochs
+    protocol["epochs_by_model"] = budgets
+    if len(set(budgets.values())) == 1:
+        protocol["epochs_per_seed"] = next(iter(budgets.values()))
+    protocol["seeds"] = list(cfg.seeds)
+    protocol["optimizer"] = "AdamW"
+    if {"SASRec", "HSTU", "HLLM"}.intersection(models):
+        protocol.update(
+            {
+                "batch_size": cfg.batch_size,
+                "embedding_dim": cfg.embed_dim,
+                "layers": cfg.layers,
+                "heads": cfg.heads,
+                "dropout": cfg.dropout,
+                "learning_rate": cfg.learning_rate,
+                "weight_decay": cfg.weight_decay,
+                "temperature": cfg.temperature,
+                "loss": "full-catalog cross entropy",
+            }
+        )
+    if "HLLM" in models:
+        protocol["hllm_item_embeddings"] = "frozen"
+    if item_embeddings is not None or semantic_ids is not None:
+        protocol["item_artifacts"] = fingerprints
+    if semantic_ids is not None:
+        from benchmarks.full_runs._sequence.tiger import TigerTrial
+
+        tiger = TigerTrial(
+            dataset,
+            semantic_ids,
+            output / "TIGER",
+            eval_batch_size=cfg.tiger_eval_batch_size,
+            eval_interval=cfg.tiger_eval_interval,
+        )
+        protocol["tiger"] = {**tiger.protocol, "epochs_per_seed": tiger_run_epochs}
+    print(f"{cfg.name} users={dataset.n_users:,}, items={dataset.n_items:,}, history={cfg.history}, training sequences={training[0].size(0):,}, training targets={len(dataset.train):,}", flush=True)
+    results = {}
+    for name in models:
+        trials = []
+        protocol["models"][name] = trials
+        for seed in cfg.seeds:
+            directory = output / name / str(seed)
+            if name == "TIGER":
+                trial = tiger.run(training, directory, tiger_run_epochs, seed, mixed_precision)
+            else:
+                trial = _run_trial(cfg, name, dataset, training, directory, epochs, seed, mixed_precision, item_embeddings)
+            precision = tiger.protocol["precision"] if name == "TIGER" else ("bf16 autocast" if mixed_precision else "float32")
+            protocol["precision_by_model"][name] = precision
+            trials.append(trial)
+            (output / "protocol.yaml").write_text(yaml.safe_dump(protocol, sort_keys=False), encoding="utf-8")
+        results[name] = {metric: mean(trial["test"][metric] for trial in trials) for metric in trials[0]["test"]}
+    return results

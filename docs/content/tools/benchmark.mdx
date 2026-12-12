@@ -1,12 +1,12 @@
 ---
 title: "Benchmarks"
-description: "Evaluation protocols, results, and reproduction commands for Torch-RecHub on five full public datasets"
+description: "Evaluation protocols, results, and reproduction commands for Torch-RecHub on full public datasets"
 sidebar: {"label": "Benchmark"}
 ---
 
 <a id="benchmarks"></a>
 
-Torch-RecHub provides a configurable benchmark suite (`benchmarks/`) for checking model implementations and the accuracy they reach on industry-scale data. The full runs on this page used one **NVIDIA RTX 5080 (16 GB)** and the same random seed (`seed=2022`). Models within each dataset use the same split and number of training epochs. The tables report final metrics on a held-out test set, using the checkpoint selected on the validation set.
+Torch-RecHub provides a configurable benchmark suite (`benchmarks/`) for checking model implementations and the accuracy they reach on industry-scale data. Unless noted otherwise in a section, the full runs on this page used one **NVIDIA RTX 5080 (16 GB)** and the same random seed (`seed=2022`). Models share a split within each comparison. Training budgets are listed by model family. The tables report final metrics on a held-out test set, using the checkpoint selected on the validation set.
 
 ---
 
@@ -87,6 +87,22 @@ Torch-RecHub provides a configurable benchmark suite (`benchmarks/`) for checkin
 
 ---
 
+### 6. MovieLens-1M (sequential and generative recommendation) [#_6-movielens-1m-sequential-and-generative-recommendation]
+
+Each user’s last two events serve as validation and test targets. Select by validation NDCG@10 and exclude seen items while retaining the target. The rows average three seeds (2022, 2023, 2024) trained for 10 epochs each. TIGER uses constrained beam search with width 20 and reports only Top-K metrics.
+
+<include>/_excerpts/ml1m-sequence.md</include>
+
+---
+
+### 7. Amazon-Beauty (sequential and generative recommendation) [#_7-amazon-beauty-sequential-and-generative-recommendation]
+
+Amazon Reviews 2014 Beauty 5-core uses the same holdouts and seeds on an NVIDIA L4. SASRec, HSTU and HLLM train for 50 epochs. TIGER trains for 100 epochs with validation every 10 epochs. History lengths, objectives and training budgets vary by model.
+
+<include>/_excerpts/beauty-sequence.md</include>
+
+---
+
 ## Reproduce full runs and evaluate custom datasets
 
 ### 1. Install dependencies [#_1-install-dependencies]
@@ -120,7 +136,39 @@ uv run python -m benchmarks.full census \
     --models MMOE PLE \
     --epochs 10 \
     --output benchmark_results/census_10
+
+# Build MiniLM embeddings and RQ-VAE semantic IDs from movie titles and genres
+OMP_NUM_THREADS=4 MKL_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 \
+uv run --extra benchmark --extra generative python -m benchmarks.full_runs.movielens_sequence.artifacts \
+    --data /path/to/ml-1m/ratings.dat \
+    --movies /path/to/ml-1m/movies.dat \
+    --output /path/to/movie-artifacts \
+    --device cuda:0
+
+# Reproduce MovieLens-1M sequential and generative models (SASRec / HSTU / HLLM / TIGER)
+uv run --extra benchmark --extra generative python -m benchmarks.full movielens_sequence \
+    --data /path/to/ml-1m/ratings.dat \
+    --models SASRec HSTU HLLM TIGER \
+    --item-artifacts /path/to/movie-artifacts \
+    --device cuda:0
+
+# Build aligned Amazon-Beauty Sentence-T5 embeddings and RQ-VAE semantic IDs, then run the 4-model benchmark
+uv run --extra benchmark --extra generative python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts \
+    --data /path/to/reviews_Beauty_5.json.gz \
+    --meta /path/to/meta_Beauty.json.gz \
+    --output /path/to/beauty-artifacts \
+    --device cuda:0
+
+uv run --extra benchmark --extra generative python -m benchmarks.full amazon_beauty_sequence \
+    --data /path/to/reviews_Beauty_5.json.gz \
+    --models SASRec HSTU HLLM TIGER \
+    --item-artifacts /path/to/beauty-artifacts \
+    --device cuda:0
 ```
+
+Both sequence suites default to SASRec and HSTU. `HLLM` keeps the precomputed item vectors frozen and trains the projection and user encoder. For HLLM alone, add `--embeddings-only` to the artifact command to skip RQ-VAE training. The artifact builder records the text encoder, quantizer settings and hashes in `artifacts_protocol.yaml`. The reference MovieLens run used four CPU threads. Thread counts and library versions can affect clustering. Compare `embedding_tensor_sha256` to verify tensor values independently of serialization filenames.
+
+`--epochs` overrides the budget for every selected model. See `epochs_by_model` and the validation history for each seed in `protocol.yaml`.
 
 The output directory contains `suite.md`, a Markdown summary, and `suite.yaml`, a structured record of the software and hardware environment, Git revision, and raw scores.
 
@@ -129,6 +177,8 @@ The output directory contains `suite.md`, a Markdown summary, and `suite.yaml`, 
 | Suite name | Expected input and download | Available models |
 | :--- | :--- | :--- |
 | `movielens` | Use an existing `ml-1m.csv` directly. For raw [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) data, put the three `.dat` files in `examples/matching/data/ml-1m/`. From the repository root run `cd examples/matching`, then `python data/ml-1m/preprocess_ml.py`. The CSV is written next to the input files. | `YoutubeDNN`, `MIND`, `ComirecDR`, `ComirecSA`, `DSSM`, `GRU4Rec`, `NARM`, `STAMP`, `SASRec`, `SINE` |
+| `movielens_sequence` | Raw [MovieLens-1M](https://grouplens.org/datasets/movielens/1m/) `ratings.dat` or a previously generated `interactions.csv`. Pass `--item-artifacts` with `movie_id_map.json` and either `item_embeddings.pt` for `HLLM` or `semantic_ids.json` for `TIGER`. | `SASRec`, `HSTU`, `HLLM`, `TIGER` |
+| `amazon_beauty_sequence` | Raw SNAP Amazon 2014 5-core [`reviews_Beauty_5.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/reviews_Beauty_5.json.gz) (or saved `interactions.csv`) paired with [`meta_Beauty.json.gz`](https://snap.stanford.edu/data/amazon/productGraph/categoryFiles/meta_Beauty.json.gz). Build `--item-artifacts` with `python -m benchmarks.full_runs.amazon_beauty_sequence.artifacts` for `HLLM` and `TIGER`. | `SASRec`, `HSTU`, `HLLM`, `TIGER` |
 | `criteo` | `criteo.csv` extracted and merged from the [seven-part Criteo archive](https://aistudio.baidu.com/dataset/detail/389642) | `WideDeep`, `DeepFM`, `DCN` |
 | `avazu` | The original [Avazu_x1.zip](https://zenodo.org/records/5700987) containing `train.csv`, `valid.csv`, and `test.csv` | `WideDeep`, `DeepFM`, `DCN` |
 | `amazon` | A complete CSV with `user_id`, `item_id`, `cate_id`, and `time` ([Amazon Electronics](https://aistudio.baidu.com/dataset/detail/355993)) | `DIN` |

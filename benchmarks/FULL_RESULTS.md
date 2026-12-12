@@ -1,6 +1,6 @@
 # Full-dataset benchmark results
 
-These experiments used one RTX 5080 (16 GB), PyTorch 2.9.1+cu130 and the Torch-RecHub models at commit `c330c81b`. Each table reports held-out test scores using one validation-selected checkpoint per model. [Data preparation and run commands](../docs/content/tools/benchmark.mdx)
+The retrieval, ranking and multi-task experiments used one RTX 5080 (16 GB), PyTorch 2.9.1+cu130 and the Torch-RecHub models at commit `c330c81b`. Each run reports held-out scores from the validation-selected checkpoint. Sequence tables average these scores across the indicated seeds. [Data preparation and run commands](../docs/content/tools/benchmark.mdx)
 
 ## MovieLens-1M
 
@@ -24,6 +24,66 @@ Each user has one test target, so Recall@K equals Hit@K. NDCG also rewards placi
 All runs use seed 2022, the 20 most recent interactions and in-batch negatives. NARM, STAMP, SASRec and SINE use only the movie history. The other encoders also use the user ID. Evaluation excludes previously seen movies and retains the current target. MIND and both ComiRec variants use the highest score across four interests for each movie.
 
 STAMP uses `emb_std=0.1` in this benchmark. With the example's 0.002 initialization, weight decay and in-batch training drove every movie's score to zero.
+
+## MovieLens-1M (Sequential and Generative)
+
+MovieLens-1M has 1,000,209 events, 6,040 users and 3,706 movies. Each user contributes up to 200 targets before the two holdouts (647,619 training targets). See the [shared protocol](./BENCHMARK_DESIGN.md). SASRec, HSTU and TIGER (experiment snapshot `ed9ff19`) used a Tesla T4, Python 3.13.18 and PyTorch 2.14.1+cu130 with BF16 autocast (emulated).
+
+- **SASRec / HSTU / HLLM**: 32-dim, 2 layers, 2 heads, dropout 0.2, 200-item history, temperature-scaled (`0.1`) full-catalog cross-entropy, `AdamW(lr=1e-3, weight_decay=1e-5)`, batch size 64, 10 epochs across seeds `2022 / 2023 / 2024` (mean reported below). HLLM uses frozen 384-dim MiniLM vectors with a trainable 32-dim projection. It ran on an RTX 4070 Ti SUPER with native BF16 autocast, Python 3.12.4 and PyTorch 2.10.0+cu128.
+- **TIGER**: T5 (`d_model=128`, `d_kv=64`, `d_ff=1024`, 4+4 layers, 6 heads, dropout 0.1, `initializer_factor=0.1`) over RQ-VAE semantic IDs built from the same MiniLM embeddings, with 2,000 hashed user tokens and 20-item right-padded histories, covering all 647,619 training targets per epoch with `AdamW(lr=3e-3, weight_decay=0.01)` and 5% warmup cosine schedule for 10 epochs (seeds `2022 / 2023 / 2024`, 20-beam trie-constrained search). Individual seed test Hit@10 / NDCG@10: `0.240728 / 0.138348` (2022), `0.237748 / 0.134291` (2023), `0.232450 / 0.128326` (2024).
+
+<!-- ANCHOR: ml1m_sequence -->
+
+| Model | Configuration | GAUC | Recall@5 / Hit@5 | Recall@10 / Hit@10 | NDCG@5 | NDCG@10 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| HSTU | 32-dim / 2 layers, 10 ep (3-seed mean) | 0.927525 | 0.175773 | 0.256291 | 0.117937 | 0.143949 |
+| SASRec | 32-dim / 2 layers, 10 ep (3-seed mean) | 0.924747 | 0.163135 | 0.239680 | 0.110517 | 0.135133 |
+| TIGER | T5 (128-dim / 4+4 layers, `init=0.1`), 10 ep (3-seed mean) | — | 0.162141 | 0.236976 | 0.109576 | 0.133655 |
+| HLLM | Frozen MiniLM, 32-dim / 2 layers, 10 ep (3-seed mean) | 0.873593 | 0.076600 | 0.127263 | 0.048446 | 0.064763 |
+
+<!-- ANCHOR_END: ml1m_sequence -->
+
+The catalog builder uses `all-MiniLM-L6-v2` at revision `1110a243fdf4706b3f48f1d95db1a4f5529b4d41`, masked mean pooling and L2 normalization. The reference used four CPU threads, seed 42 and 200 RQ-VAE epochs. Only the RQ-VAE input is scaled by `sqrt(384)`. All three Sinkhorn epsilons are `0.003`. Training includes the padding row and export drops it after assigning collision suffixes. The checkpoint minimizes collision rate measured every 10 epochs.
+
+The serialized `.pt` hash can change with the archive name. For a content check, compare `embedding_tensor_sha256` in `artifacts_protocol.yaml` against `aebfde936be3a98851cd6712d08dbfcd9b53b13e98cb7a85857a944b63013628` (contiguous FP32 bytes including PAD). CPU threading, library versions and hardware can affect RQ-VAE codes.
+
+SHA-256 fingerprints of the inputs used for the reported runs:
+- `ratings.dat`: `506d64ca44484487c11dc2d9a28de5c54948213e6b96285e298afe28d6ea4e0f`
+- `interactions.csv`: `ad7ee139ebd04eb795e3f1bbb69e9b4ac3f1ede24ad56eb5b4c62efe2251c550`
+- `movie_id_map.json`: `493e7d65bd45f57e69ac34af1b6be4338e8ab4fda8855adcbc7d1b0ebfc1bd7b`
+- `item_embeddings.pt`: `0999a2f2690f41685e9f532bfa9e9c6b0eebde75ed18262baf8249979ffee93d`
+- `semantic_ids.json`: `5a1a0ba6666d4953283d81b9483e3141c53735ac000883daa2dbe6ffccae1f55`
+- `movies.dat`: `0140fc2356357c1a851d0f52e893a1e4d3696df632c4141cea8d5bc3d621f0b9`
+
+## Amazon-Beauty (Sequential and Generative)
+
+Amazon Reviews 2014 Beauty 5-core has 198,502 events, 22,363 users and 12,101 items. Each user contributes up to 50 targets before the two holdouts (128,031 training targets). Runs used an NVIDIA L4, BF16 autocast, Python 3.13.18 and PyTorch 2.14.1+cu130.
+
+The RQ-VAE builder used seed 2022, 1,000 epochs (`eval_step=50`), per-dimension standardized 768-dim `sentence-transformers/sentence-t5-base` embeddings (`fc5d4628481afbbaaacd7af6bb07cf9d3865f781`, including the `2_Dense` projection) without PAD, and Sinkhorn epsilons `[0, 0, 0.003]`. TIGER searches the eligible catalog with constrained beams. SASRec, HSTU and HLLM score every item.
+
+- **SASRec / HSTU / HLLM**: 64-dim, 2 layers, 2 heads, dropout 0.5, 50-item history, temperature-scaled (`0.1`) full-catalog cross-entropy, `AdamW(lr=1e-3, weight_decay=1e-5)`, batch size 128, 50 epochs across seeds `2022 / 2023 / 2024` (mean reported below). HLLM uses frozen 768-dim Sentence-T5 vectors with a trainable 64-dim projection.
+- **TIGER**: T5 (`d_model=128`, `d_kv=64`, `d_ff=1024`, 4+4 layers, 6 heads, dropout 0.1, `initializer_factor=0.1`) over 4-token RQ-VAE semantic IDs (`[256, 256, 256]` + collision suffix, 4.52% raw collision rate on the standardized `sentence-t5-base` embeddings), with 2,000 hashed user tokens and 20-item right-padded histories, covering all `128,031` training targets per epoch with `AdamW(lr=3e-3, weight_decay=0.01)` and 5% warmup cosine schedule for 100 epochs (`eval_interval=10`, seeds `2022 / 2023 / 2024`, 20-beam trie-constrained search; best validation epochs `80 / 90 / 80`). Individual seed test Hit@10 / NDCG@10: `0.061664 / 0.034692` (2022), `0.057774 / 0.032229` (2023), `0.059563 / 0.032850` (2024).
+
+<!-- ANCHOR: beauty_sequence -->
+
+| Model | Configuration | GAUC | Recall@5 / Hit@5 | Recall@10 / Hit@10 | NDCG@5 | NDCG@10 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| SASRec | 64-dim / 2 layers, dropout 0.5, 50 ep (3-seed mean) | 0.787238 | 0.068193 | 0.097169 | 0.047690 | 0.057035 |
+| HSTU | 64-dim / 2 layers, dropout 0.5, 50 ep (3-seed mean) | 0.790059 | 0.066837 | 0.094740 | 0.046142 | 0.055118 |
+| TIGER | T5 (128-dim / 4+4 layers, `init=0.1`), 100 ep (3-seed mean) | — | 0.040334 | 0.059667 | 0.027050 | 0.033257 |
+| HLLM | Frozen Sentence-T5, 64-dim / 2 layers, 50 ep (3-seed mean) | 0.785562 | 0.026353 | 0.043465 | 0.016684 | 0.022178 |
+
+<!-- ANCHOR_END: beauty_sequence -->
+
+For a tensor content check independent of `.pt` serialization metadata, compare `embedding_tensor_sha256` in `artifacts_protocol.yaml` against `fdfacdfb5b7cde48c7d61e1865f7575c276d857f58c54ee52bb98b565d90a10c` (contiguous FP32 bytes including PAD).
+
+SHA-256 fingerprints of the inputs used for the reported runs:
+- `reviews_Beauty_5.json.gz`: `e5925ec99023f1dc9c7d3dff7ef34cfeacd40d1b981b5525e1e4ba9c8abc18fe`
+- `meta_Beauty.json.gz`: `c7977dc0e0ead14ac7df8c1c6de74da00e4bebfad87a0f0c5763d4c5bc9b53a0`
+- `interactions.csv`: `fedff6f98f130057965be1c9c43d2745aeba99b7ee94fd77ecbd59062fe2e91d`
+- `item_id_map.json`: `6de3a0bfc08f0e72d6e1b3c9e6c2c89fae653d2dc5b7359034cfdd930ce162dd`
+- `item_embeddings.pt`: `1f8ce753aade2b7f5f0ee19948d0ec6d6a2bb4f0ca331a9e872ca2a6985d4a2d`
+- `semantic_ids.json`: `17e70871d7c20bac6b4617aaf6850af33f26d2ac47767ac5e8d03adfe0d9385d`
 
 ## Avazu_x1
 
@@ -73,6 +133,8 @@ Both models trained for two epochs. About 10% of search IDs from the training fi
 | Dataset | Training examples | Validation examples | Test examples | Training batch size |
 | --- | ---: | ---: | ---: | ---: |
 | MovieLens-1M | 982,089 | 6,040 | 6,040 | 512 |
+| MovieLens-1M (sequence) | 647,619 (6,040 sequences) | 6,040 | 6,040 | 64 / 256 |
+| Amazon-Beauty (sequence) | 128,031 (22,363 sequences) | 22,363 | 22,363 | 128 / 256 |
 | Avazu_x1 | 28,300,276 | 4,042,897 | 8,085,794 | 8,192 |
 | Criteo | 32,088,431 | 4,584,061 | 9,168,125 | 16,384 |
 | Census-Income | 199,523 | 49,881 | 49,881 | 1,024 |
